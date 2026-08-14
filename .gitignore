@@ -41,3 +41,5 @@ website/vendor
 # coverage file
 coverage.html
 coverage.out
+.spectra/
+openspec/.vector-search.db*
