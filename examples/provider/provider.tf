@@ -1,7 +1,13 @@
-# T057: Example configuration with all 4 attributes
+# Choose a regional endpoint mapping. Defaults to "legacy".
 provider "zillaforge" {
-  # API endpoint - defaults to production if not specified
-  api_endpoint = "https://api.zillaforge.com"
+  region = "ai-cloud"
+
+  # Optional endpoint overrides. VPS/VRM use api_endpoint; IAM, account,
+  # project, and permission operations use identity_endpoint.
+  # An explicit endpoint takes precedence over the endpoint derived from
+  # region. Each endpoint is resolved independently.
+  # api_endpoint      = "https://api.example.com"
+  # identity_endpoint = "https://identity.example.com"
 
   # API key - required for authentication
   # Can be provided via ZILLAFORGE_API_KEY environment variable
@@ -46,4 +52,6 @@ provider "zillaforge" {
 # Environment variable usage example:
 # export ZILLAFORGE_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
 # export ZILLAFORGE_PROJECT_ID="12345"
+# export ZILLAFORGE_REGION="ai-trust"
+# export ZILLAFORGE_IDENTITY_ENDPOINT="https://identity.example.com"
 # terraform plan

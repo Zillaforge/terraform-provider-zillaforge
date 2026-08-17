@@ -73,8 +73,8 @@ func TestZillaforgeProvider_Configure_InitializesSDK(t *testing.T) {
 	oldFactory := newClientWrapper
 	defer func() { newClientWrapper = oldFactory }()
 
-	newClientWrapper = func(apiEndpoint, apiKey string) clientWrapper {
-		return &testClient{projectResult: struct{}{}, projectErr: nil}
+	newClientWrapper = func(apiEndpoint, identityEndpoint, apiKey string) (clientWrapper, error) {
+		return &testClient{projectResult: struct{}{}, projectErr: nil}, nil
 	}
 
 	req := frameworkProvider.ConfigureRequest{}
@@ -106,8 +106,8 @@ func TestZillaforgeProvider_Configure_InvalidCredentials(t *testing.T) {
 	oldFactory := newClientWrapper
 	defer func() { newClientWrapper = oldFactory }()
 
-	newClientWrapper = func(apiEndpoint, apiKey string) clientWrapper {
-		return &testClient{projectResult: nil, projectErr: fmt.Errorf("simulated SDK error")}
+	newClientWrapper = func(apiEndpoint, identityEndpoint, apiKey string) (clientWrapper, error) {
+		return &testClient{projectResult: nil, projectErr: fmt.Errorf("simulated SDK error")}, nil
 	}
 
 	req := frameworkProvider.ConfigureRequest{}
@@ -221,8 +221,8 @@ func TestZillaforgeProvider_Schema_ValidWithProjectID(t *testing.T) {
 	oldFactory := newClientWrapper
 	defer func() { newClientWrapper = oldFactory }()
 
-	newClientWrapper = func(apiEndpoint, apiKey string) clientWrapper {
-		return &testClient{projectResult: struct{}{}, projectErr: nil}
+	newClientWrapper = func(apiEndpoint, identityEndpoint, apiKey string) (clientWrapper, error) {
+		return &testClient{projectResult: struct{}{}, projectErr: nil}, nil
 	}
 
 	req := frameworkProvider.ConfigureRequest{}
@@ -250,8 +250,8 @@ func TestZillaforgeProvider_Schema_ValidWithProjectSysCode(t *testing.T) {
 	oldFactory := newClientWrapper
 	defer func() { newClientWrapper = oldFactory }()
 
-	newClientWrapper = func(apiEndpoint, apiKey string) clientWrapper {
-		return &testClient{projectResult: struct{}{}, projectErr: nil}
+	newClientWrapper = func(apiEndpoint, identityEndpoint, apiKey string) (clientWrapper, error) {
+		return &testClient{projectResult: struct{}{}, projectErr: nil}, nil
 	}
 
 	req := frameworkProvider.ConfigureRequest{}
@@ -326,8 +326,8 @@ func TestZillaforgeProvider_MultiInstance_Aliases(t *testing.T) {
 	oldFactory := newClientWrapper
 	defer func() { newClientWrapper = oldFactory }()
 
-	newClientWrapper = func(apiEndpoint, apiKey string) clientWrapper {
-		return &testClient{projectResult: apiKey, projectErr: nil}
+	newClientWrapper = func(apiEndpoint, identityEndpoint, apiKey string) (clientWrapper, error) {
+		return &testClient{projectResult: apiKey, projectErr: nil}, nil
 	}
 
 	// Configure first instance
@@ -359,5 +359,135 @@ func TestZillaforgeProvider_MultiInstance_Aliases(t *testing.T) {
 	// Verify the DataSourceData/ResourceData reflect distinct clients
 	if fmt.Sprint(resp1.DataSourceData) == fmt.Sprint(resp2.DataSourceData) {
 		t.Fatalf("Expected distinct SDK clients per provider instance, got identical values")
+	}
+}
+
+func TestResolveEndpoints(t *testing.T) {
+	tests := []struct {
+		name             string
+		region           string
+		apiEndpoint      string
+		identityEndpoint string
+		wantAPI          string
+		wantIdentity     string
+		wantErr          bool
+	}{
+		{
+			name:         "legacy defaults",
+			region:       "legacy",
+			wantAPI:      "https://api.trusted-cloud.nchc.org.tw",
+			wantIdentity: "https://api.trusted-cloud.nchc.org.tw",
+		},
+		{
+			name:         "ai cloud defaults",
+			region:       "ai-cloud",
+			wantAPI:      "https://api.ai-cloud.iic.nchc.org.tw",
+			wantIdentity: "https://api.central.iic.nchc.org.tw",
+		},
+		{
+			name:         "ai trust defaults",
+			region:       "ai-trust",
+			wantAPI:      "https://api.ai-trust.iic.nchc.org.tw",
+			wantIdentity: "https://api.central.iic.nchc.org.tw",
+		},
+		{
+			name:             "partial override",
+			region:           "ai-cloud",
+			identityEndpoint: "https://identity.example.test",
+			wantAPI:          "https://api.ai-cloud.iic.nchc.org.tw",
+			wantIdentity:     "https://identity.example.test",
+		},
+		{
+			name:    "invalid region",
+			region:  "unknown",
+			wantErr: true,
+		},
+		{
+			name:        "invalid endpoint",
+			region:      "legacy",
+			apiEndpoint: "not-a-url",
+			wantErr:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiEndpoint, identityEndpoint, err := resolveEndpoints(tt.region, tt.apiEndpoint, tt.identityEndpoint)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveEndpoints() error = %v", err)
+			}
+			if apiEndpoint != tt.wantAPI || identityEndpoint != tt.wantIdentity {
+				t.Fatalf("resolveEndpoints() = (%q, %q), want (%q, %q)", apiEndpoint, identityEndpoint, tt.wantAPI, tt.wantIdentity)
+			}
+		})
+	}
+}
+
+func TestZillaforgeProvider_Configure_UsesRegionEndpoints(t *testing.T) {
+	ctx := context.Background()
+	prov := New("test")()
+
+	t.Setenv("ZILLAFORGE_API_KEY", generateTestJWT(t, ""))
+	t.Setenv("ZILLAFORGE_PROJECT_ID", "test-project-123")
+	t.Setenv("ZILLAFORGE_PROJECT_SYS_CODE", "")
+	t.Setenv("ZILLAFORGE_REGION", "ai-cloud")
+	t.Setenv("ZILLAFORGE_API_ENDPOINT", "")
+	t.Setenv("ZILLAFORGE_IDENTITY_ENDPOINT", "")
+
+	var gotAPI, gotIdentity string
+	oldFactory := newClientWrapper
+	defer func() { newClientWrapper = oldFactory }()
+	newClientWrapper = func(apiEndpoint, identityEndpoint, apiKey string) (clientWrapper, error) {
+		gotAPI = apiEndpoint
+		gotIdentity = identityEndpoint
+		return &testClient{projectResult: struct{}{}}, nil
+	}
+
+	resp := &frameworkProvider.ConfigureResponse{}
+	prov.Configure(ctx, frameworkProvider.ConfigureRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Configure() diagnostics = %v", resp.Diagnostics.Errors())
+	}
+	if gotAPI != "https://api.ai-cloud.iic.nchc.org.tw" {
+		t.Errorf("API endpoint = %q", gotAPI)
+	}
+	if gotIdentity != "https://api.central.iic.nchc.org.tw" {
+		t.Errorf("identity endpoint = %q", gotIdentity)
+	}
+}
+
+func TestZillaforgeProvider_Configure_EnvironmentEndpointsOverrideRegion(t *testing.T) {
+	ctx := context.Background()
+	prov := New("test")()
+
+	t.Setenv("ZILLAFORGE_API_KEY", generateTestJWT(t, ""))
+	t.Setenv("ZILLAFORGE_PROJECT_ID", "test-project-123")
+	t.Setenv("ZILLAFORGE_PROJECT_SYS_CODE", "")
+	t.Setenv("ZILLAFORGE_REGION", "ai-trust")
+	t.Setenv("ZILLAFORGE_API_ENDPOINT", "https://api.example.test")
+	t.Setenv("ZILLAFORGE_IDENTITY_ENDPOINT", "https://identity.example.test")
+
+	var gotAPI, gotIdentity string
+	oldFactory := newClientWrapper
+	defer func() { newClientWrapper = oldFactory }()
+	newClientWrapper = func(apiEndpoint, identityEndpoint, apiKey string) (clientWrapper, error) {
+		gotAPI = apiEndpoint
+		gotIdentity = identityEndpoint
+		return &testClient{projectResult: struct{}{}}, nil
+	}
+
+	resp := &frameworkProvider.ConfigureResponse{}
+	prov.Configure(ctx, frameworkProvider.ConfigureRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Configure() diagnostics = %v", resp.Diagnostics.Errors())
+	}
+	if gotAPI != "https://api.example.test" || gotIdentity != "https://identity.example.test" {
+		t.Fatalf("endpoints = (%q, %q)", gotAPI, gotIdentity)
 	}
 }
