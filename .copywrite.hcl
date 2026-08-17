@@ -23,5 +23,9 @@ project {
 
     # spec-kit configuration
     ".specify/**",
+    #
+    ".devcontainer/**",
+    #
+    "openspec/**"
   ]
 }
