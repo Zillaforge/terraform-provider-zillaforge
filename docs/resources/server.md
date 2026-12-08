@@ -121,9 +121,9 @@ resource "zillaforge_server" "app" {
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
   }
 
-  keypair = zillaforge_keypair.admin.name
+  keypair = zillaforge_keypair.admin.id
 
-  user_data = base64encode(<<-EOF
+  user_data = <<-EOF
     #cloud-config
     package_update: true
     package_upgrade: true
@@ -133,7 +133,6 @@ resource "zillaforge_server" "app" {
       - systemctl enable nginx
       - systemctl start nginx
   EOF
-  )
 
   wait_for_active = true
 
@@ -353,11 +352,11 @@ resource "zillaforge_server" "temp_no_wait" {
 ### Optional
 
 - `description` (String) A human-readable description of the server. Maximum 1000 characters.
-- `keypair` (String) The name of the SSH keypair to inject into the server for authentication. **Changing this attribute is not supported and will be rejected at plan time.** Use the `zillaforge_keypairs` data source to list available keypairs or create a new one with the `zillaforge_keypair` resource.
+- `keypair` (String) The ID of the SSH keypair to inject into the server for authentication (sent unchanged as `keypair_id`). **Changing this attribute is not supported and will be rejected at plan time.** Use the `zillaforge_keypairs` data source to list available keypairs or create a new one with the `zillaforge_keypair` resource.
 - `network_attachment` (Block List) Network interfaces to attach to the server. Each block defines a network connection. At least one network attachment is required, and at most one can be marked as `primary=true`. (see [below for nested schema](#nestedblock--network_attachment))
-- `password` (String, Sensitive) Password for the server. Must be base64-encoded. **Changing this attribute is not supported and will be rejected at plan time.** This attribute is sensitive and will not appear in logs or plan output.
+- `password` (String, Sensitive) Raw password for the server. The provider automatically Base64-encodes this value once before sending it to the API; do not pre-encode it. **Changing this attribute is not supported and will be rejected at plan time.** This attribute is sensitive and will not appear in logs or plan output.
 - `timeouts` (Block, Optional) Configurable timeouts for create, update, and delete operations. (see [below for nested schema](#nestedblock--timeouts))
-- `user_data` (String, Sensitive) Cloud-init user data for configuring the server on first boot. Must be base64-encoded (use Terraform's `base64encode()` function). Maximum size 64KB. **Changing this attribute is not supported and will be rejected at plan time.** The user data is not returned by the API for security reasons, so it will not appear in state after import.
+- `user_data` (String, Sensitive) Raw cloud-init user data for configuring the server on first boot. The provider automatically Base64-encodes this value once into `boot_script` before sending it to the API; do not wrap it in `base64encode()`. Maximum size 64KB. **Changing this attribute is not supported and will be rejected at plan time.** The user data is not returned by the API for security reasons, so it will not appear in state after import.
 - `wait_for_active` (Boolean) Whether to wait for the server to reach `active` status after creation. **This value is used only during create/apply and is not stored in state; changing it does not trigger resource updates.** When set to `true` (default), Terraform will poll the server status until it reaches `active` state or the timeout is exceeded. When set to `false`, Terraform will return immediately after the API responds, without waiting for the server to become active. Default is `true`.
 - `wait_for_deleted` (Boolean) Whether to wait for the server to be fully deleted. **This value is used only during delete/apply and is not stored in state; changing it does not trigger resource updates.** When set to `true` (default), Terraform will poll the server status until it is fully deleted or the timeout is exceeded. When set to `false`, Terraform will return immediately after the delete API call, without waiting for the server deletion to complete. Default is `true`.
 

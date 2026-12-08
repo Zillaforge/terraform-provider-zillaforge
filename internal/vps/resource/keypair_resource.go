@@ -9,6 +9,7 @@ import (
 
 	cloudsdk "github.com/Zillaforge/cloud-sdk"
 	keypairsmodels "github.com/Zillaforge/cloud-sdk/models/vps/keypairs"
+	"github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/helper"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/model"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -177,6 +178,14 @@ func (r *KeypairResource) Read(ctx context.Context, req resource.ReadRequest, re
 	vpsClient := r.client.VPS()
 	keypair, err := vpsClient.Keypairs().Get(ctx, state.ID.ValueString())
 	if err != nil {
+		if helper.IsNotFound(err) {
+			tflog.Warn(ctx, "Keypair not found; removing from state", map[string]interface{}{
+				"id": state.ID.ValueString(),
+			})
+			resp.State.RemoveResource(ctx)
+			return
+		}
+
 		resp.Diagnostics.AddError(
 			"Read Error",
 			fmt.Sprintf("Unable to read keypair: %s", err),
@@ -262,6 +271,13 @@ func (r *KeypairResource) Delete(ctx context.Context, req resource.DeleteRequest
 	vpsClient := r.client.VPS()
 	err := vpsClient.Keypairs().Delete(ctx, state.ID.ValueString())
 	if err != nil {
+		if helper.IsNotFound(err) {
+			tflog.Warn(ctx, "Keypair already deleted", map[string]interface{}{
+				"id": state.ID.ValueString(),
+			})
+			return
+		}
+
 		resp.Diagnostics.AddError(
 			"Delete Error",
 			fmt.Sprintf("Unable to delete keypair: %s", err),

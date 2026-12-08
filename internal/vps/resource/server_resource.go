@@ -5,6 +5,7 @@ package resource
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -42,9 +45,130 @@ type ServerResource struct {
 
 // Ensure provider defined types fully satisfy framework interfaces.
 var (
-	_ resource.Resource                = &ServerResource{}
-	_ resource.ResourceWithImportState = &ServerResource{}
+	_ resource.Resource                   = &ServerResource{}
+	_ resource.ResourceWithImportState    = &ServerResource{}
+	_ resource.ResourceWithValidateConfig = &ServerResource{}
 )
+
+const defaultSecurityGroupIDsPrivateKey = "default_security_group_ids"
+
+type defaultSGState struct {
+	IDs     []string `json:"ids,omitempty"`
+	Pending bool     `json:"pending,omitempty"`
+}
+
+type privateStateGetter interface {
+	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
+}
+
+type privateStateSetter interface {
+	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
+}
+
+func loadDefaultSecurityGroupIDs(ctx context.Context, getter privateStateGetter) (map[string]defaultSGState, diag.Diagnostics) {
+	result := make(map[string]defaultSGState)
+	if getter == nil {
+		return result, nil
+	}
+	raw, diags := getter.GetKey(ctx, defaultSecurityGroupIDsPrivateKey)
+	if diags.HasError() || len(raw) == 0 {
+		return result, diags
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		tflog.Warn(ctx, "Failed to decode private default security group state; ignoring", map[string]interface{}{
+			"error": err.Error(),
+		})
+		return make(map[string]defaultSGState), diags
+	}
+	return result, diags
+}
+
+func saveDefaultSecurityGroupIDs(ctx context.Context, setter privateStateSetter, defaults map[string]defaultSGState) diag.Diagnostics {
+	if setter == nil {
+		return nil
+	}
+	if len(defaults) == 0 {
+		return setter.SetKey(ctx, defaultSecurityGroupIDsPrivateKey, nil)
+	}
+	raw, err := json.Marshal(defaults)
+	if err != nil {
+		var diags diag.Diagnostics
+		diags.AddError("State Error", fmt.Sprintf("Unable to serialize default security group state: %s", err))
+		return diags
+	}
+	return setter.SetKey(ctx, defaultSecurityGroupIDsPrivateKey, raw)
+}
+
+func isExplicitlyEmptyList(ctx context.Context, list types.List) bool {
+	if list.IsNull() || list.IsUnknown() {
+		return false
+	}
+	var elems []types.String
+	return len(list.ElementsAs(ctx, &elems, false)) == 0 && len(elems) == 0
+}
+
+func sortedCopy(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	sort.Strings(out)
+	return out
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isAuthoritativeDefaultSGs(nic *servermodels.ServerNIC, apiSGIDs []string) bool {
+	if nic == nil || len(apiSGIDs) == 0 || len(nic.SecurityGroups) != len(apiSGIDs) {
+		return false
+	}
+	named := make(map[string]string, len(nic.SecurityGroups))
+	for _, sg := range nic.SecurityGroups {
+		if sg == nil || sg.ID == "" {
+			return false
+		}
+		named[sg.ID] = sg.Name
+	}
+	for _, id := range apiSGIDs {
+		name, ok := named[id]
+		if !ok || !strings.EqualFold(name, "default") {
+			return false
+		}
+	}
+	return true
+}
+
+func extractAuthoritativeDefaultSGIDs(nic *servermodels.ServerNIC) ([]string, bool) {
+	if nic == nil {
+		return nil, false
+	}
+	if len(nic.SGIDs) == 0 {
+		return nil, true
+	}
+	if len(nic.SecurityGroups) == 0 {
+		// Missing SecurityGroups metadata: treat unnamed SGIDs as ambiguous rather than platform defaults.
+		return nil, false
+	}
+	var defaults []string
+	for _, sg := range nic.SecurityGroups {
+		if sg != nil && sg.ID != "" && strings.EqualFold(sg.Name, "default") {
+			defaults = append(defaults, sg.ID)
+		}
+	}
+	if len(defaults) == 0 {
+		return nil, false
+	}
+	sort.Strings(defaults)
+	return defaults, true
+}
 
 // NewServerResource creates a new instance of the server resource.
 func NewServerResource() resource.Resource {
@@ -186,14 +310,14 @@ func (r *ServerResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				Optional:            true,
 			},
 			"keypair": schema.StringAttribute{
-				MarkdownDescription: "The name of the SSH keypair to inject into the server for authentication. **Changing this attribute is not supported and will be rejected at plan time.** Use the `zillaforge_keypairs` data source to list available keypairs or create a new one with the `zillaforge_keypair` resource.",
+				MarkdownDescription: "The ID of the SSH keypair to inject into the server for authentication (sent unchanged as `keypair_id`). **Changing this attribute is not supported and will be rejected at plan time.** Use the `zillaforge_keypairs` data source to list available keypairs or create a new one with the `zillaforge_keypair` resource.",
 				Optional:            true,
 				PlanModifiers: []planmodifier.String{
 					modifiers.ImmutableAttributePlanModifier("keypair"),
 				},
 			},
 			"password": schema.StringAttribute{
-				MarkdownDescription: "Password for the server. Must be base64-encoded. **Changing this attribute is not supported and will be rejected at plan time.** This attribute is sensitive and will not appear in logs or plan output.",
+				MarkdownDescription: "Raw password for the server. The provider automatically Base64-encodes this value once before sending it to the API; do not pre-encode it. **Changing this attribute is not supported and will be rejected at plan time.** This attribute is sensitive and will not appear in logs or plan output.",
 				Optional:            true,
 				Sensitive:           true,
 				PlanModifiers: []planmodifier.String{
@@ -201,7 +325,7 @@ func (r *ServerResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				},
 			},
 			"user_data": schema.StringAttribute{
-				MarkdownDescription: "Cloud-init user data for configuring the server on first boot. Must be base64-encoded (use Terraform's `base64encode()` function). Maximum size 64KB. **Changing this attribute is not supported and will be rejected at plan time.** The user data is not returned by the API for security reasons, so it will not appear in state after import.",
+				MarkdownDescription: "Raw cloud-init user data for configuring the server on first boot. The provider automatically Base64-encodes this value once into `boot_script` before sending it to the API; do not wrap it in `base64encode()`. Maximum size 64KB. **Changing this attribute is not supported and will be rejected at plan time.** The user data is not returned by the API for security reasons, so it will not appear in state after import.",
 				Optional:            true,
 				Sensitive:           true,
 				PlanModifiers: []planmodifier.String{
@@ -268,11 +392,65 @@ func (r *ServerResource) Configure(ctx context.Context, req resource.ConfigureRe
 	r.client = client
 }
 
+func (r *ServerResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config resourcemodels.ServerResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Inline floating IP association requires the server to reach ACTIVE status first so NICs are ready.
+	if !config.WaitForActive.IsNull() && !config.WaitForActive.IsUnknown() && !config.WaitForActive.ValueBool() {
+		if !config.NetworkAttachment.IsNull() && !config.NetworkAttachment.IsUnknown() {
+			var attachments []resourcemodels.NetworkAttachmentModel
+			resp.Diagnostics.Append(config.NetworkAttachment.ElementsAs(ctx, &attachments, false)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			for i, att := range attachments {
+				// Defer validation while floating_ip_id is unknown (e.g. a conditional expression
+				// that may resolve to null); the pre-create guard in Create enforces the resolved value.
+				if !att.FloatingIPID.IsNull() && !att.FloatingIPID.IsUnknown() && att.FloatingIPID.ValueString() != "" {
+					resp.Diagnostics.AddAttributeError(
+						path.Root("network_attachment").AtListIndex(i).AtName("floating_ip_id"),
+						"Invalid Configuration Combination",
+						"Cannot set floating_ip_id on network_attachment when wait_for_active is false. Inline floating IP association requires waiting for the server to become ACTIVE so its NICs are ready. Set wait_for_active = true or omit floating_ip_id.",
+					)
+				}
+			}
+		}
+	}
+}
+
 func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan resourcemodels.ServerResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	waitForActive := true
+	if !plan.WaitForActive.IsNull() && !plan.WaitForActive.IsUnknown() {
+		waitForActive = plan.WaitForActive.ValueBool()
+	}
+
+	var planNetworkAttachments []resourcemodels.NetworkAttachmentModel
+	resp.Diagnostics.Append(plan.NetworkAttachment.ElementsAs(ctx, &planNetworkAttachments, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if !waitForActive {
+		for i, att := range planNetworkAttachments {
+			if !att.FloatingIPID.IsNull() && !att.FloatingIPID.IsUnknown() && att.FloatingIPID.ValueString() != "" {
+				resp.Diagnostics.AddAttributeError(
+					path.Root("network_attachment").AtListIndex(i).AtName("floating_ip_id"),
+					"Invalid Configuration Combination",
+					"Cannot set floating_ip_id on network_attachment when wait_for_active is false. Inline floating IP association requires waiting for the server to become ACTIVE so its NICs are ready. Set wait_for_active = true or omit floating_ip_id.",
+				)
+				return
+			}
+		}
 	}
 
 	tflog.Debug(ctx, "Creating server", map[string]interface{}{
@@ -308,12 +486,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 		"status": serverRes.Server.Status,
 	})
 
-	// Wait for active status if requested
-	waitForActive := true
-	if !plan.WaitForActive.IsNull() {
-		waitForActive = plan.WaitForActive.ValueBool()
-	}
-
 	if waitForActive {
 		// Get timeout from config (default 10m)
 		timeout := 10 * time.Minute
@@ -341,174 +513,258 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 		}
 
 		// Associate floating IPs after server is ACTIVE (NICs ready)
-		var planNetworkAttachments []resourcemodels.NetworkAttachmentModel
-		resp.Diagnostics.Append(plan.NetworkAttachment.ElementsAs(ctx, &planNetworkAttachments, false)...)
-		if !resp.Diagnostics.HasError() {
-			resp.Diagnostics.Append(helper.AssociateFloatingIPsForServer(ctx, serverRes, planNetworkAttachments)...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
+		resp.Diagnostics.Append(helper.AssociateFloatingIPsForServer(ctx, serverRes, planNetworkAttachments)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 
-			// Refresh server state after floating IP association to get updated NIC information
-			var err error
-			serverRes, err = vpsClient.Servers().Get(ctx, serverRes.Server.ID)
-			if err != nil {
-				resp.Diagnostics.AddError(
-					"Failed to refresh server after floating IP association",
-					fmt.Sprintf("Could not retrieve updated server state: %s", err.Error()),
-				)
-				return
-			}
+		// Refresh server state after floating IP association to get updated NIC information
+		serverRes, err = vpsClient.Servers().Get(ctx, serverRes.Server.ID)
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Failed to refresh server after floating IP association",
+				fmt.Sprintf("Could not retrieve updated server state: %s", err.Error()),
+			)
+			return
 		}
 	}
 
-	// Map response to state
-	state, diags := helper.MapServerToState(ctx, serverRes)
-	resp.Diagnostics.Append(diags...)
+	// Fetch NICs once to map server state cleanly.
+	isBuildCreate := strings.EqualFold(string(serverRes.Server.Status), string(servermodels.ServerStatusBuild))
+	nics, nicErr := serverRes.NICs().List(ctx)
+	if nicErr != nil {
+		// Persist created server ID and planned attachments before surfacing the error
+		// so the already-created server is never orphaned in VPS.
+		state, mapDiags := helper.MapServerWithNICsToState(ctx, serverRes, nil)
+		resp.Diagnostics.Append(mapDiags...)
+		plannedList, planListDiags := helper.BuildPlannedNetworkAttachments(ctx, planNetworkAttachments)
+		resp.Diagnostics.Append(planListDiags...)
+		if !resp.Diagnostics.HasError() {
+			defaultSGs := make(map[string]defaultSGState)
+			for _, p := range planNetworkAttachments {
+				if isExplicitlyEmptyList(ctx, p.SecurityGroupIDs) {
+					defaultSGs[p.NetworkID.ValueString()] = defaultSGState{Pending: true}
+				}
+			}
+			resp.Diagnostics.Append(saveDefaultSecurityGroupIDs(ctx, resp.Private, defaultSGs)...)
+			state.NetworkAttachment = plannedList
+			state.UserData = plan.UserData
+			state.Password = plan.Password
+			state.Keypair = plan.Keypair
+			state.WaitForActive = plan.WaitForActive
+			state.WaitForDeleted = plan.WaitForDeleted
+			state.Timeouts = plan.Timeouts
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		}
+		resp.Diagnostics.AddError(
+			"Create Error",
+			fmt.Sprintf("Server %s was created, but retrieving its network interfaces failed: %s", serverRes.Server.ID, nicErr),
+		)
+		return
+	}
+
+	// Map response to state using already-fetched NICs.
+	state, mapDiags := helper.MapServerWithNICsToState(ctx, serverRes, nics)
+	resp.Diagnostics.Append(mapDiags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// Reorder network_attachment to match user-provided plan order (preserve which block was marked primary)
-	// We prefer plan's order/primary selection since the API does not expose a stable primary flag.
-	var planNetworkAttachments []resourcemodels.NetworkAttachmentModel
-	planDiags := plan.NetworkAttachment.ElementsAs(ctx, &planNetworkAttachments, false)
-	// Only attempt reorder if we can successfully read the plan attachments
-	if len(planDiags) == 0 {
-		// Build a map from network_id -> ServerNIC for quick lookup
-		nics, err := serverRes.NICs().List(ctx)
-		if err == nil {
-			nicMap := make(map[string]*servermodels.ServerNIC, len(nics))
-			for _, nic := range nics {
-				nicMap[nic.NetworkID] = nic
-			}
+	defaultSGs := make(map[string]defaultSGState)
 
-			networkAttachmentAttrTypes := map[string]attr.Type{
-				"network_id":         types.StringType,
-				"ip_address":         types.StringType,
-				"primary":            types.BoolType,
-				"security_group_ids": types.ListType{ElemType: types.StringType},
-				"floating_ip_id":     types.StringType,
-				"floating_ip":        types.StringType,
+	if len(nics) == 0 {
+		// Async creation (wait_for_active = false) while server is still BUILD and NICs
+		// are not yet materialized: retain planned network_attachment entries so state
+		// matches the plan without inconsistency.
+		plannedList, planListDiags := helper.BuildPlannedNetworkAttachments(ctx, planNetworkAttachments)
+		resp.Diagnostics.Append(planListDiags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		state.NetworkAttachment = plannedList
+		for _, p := range planNetworkAttachments {
+			if isExplicitlyEmptyList(ctx, p.SecurityGroupIDs) {
+				defaultSGs[p.NetworkID.ValueString()] = defaultSGState{Pending: isBuildCreate}
 			}
+		}
+	} else {
+		// Reorder network_attachment to match user-provided plan order (preserve which block was marked primary).
+		// We prefer plan's order/primary selection since the API does not expose a stable primary flag.
+		nicMap := make(map[string]*servermodels.ServerNIC, len(nics))
+		for _, nic := range nics {
+			nicMap[nic.NetworkID] = nic
+		}
 
-			ordered := make([]attr.Value, 0, len(nics))
-			// Add attachments in plan order
-			for _, p := range planNetworkAttachments {
-				nid := p.NetworkID.ValueString()
-				nic := nicMap[nid]
-				// Map SecurityGroupIDs: prefer plan-specified order if present, otherwise use API NIC SGIDs (sorted deterministically)
-				sgVals := make([]attr.Value, 0)
-				var planSGs []types.String
-				if d := p.SecurityGroupIDs.ElementsAs(ctx, &planSGs, false); len(d) == 0 && len(planSGs) > 0 {
-					for _, sg := range planSGs {
-						sgVals = append(sgVals, types.StringValue(sg.ValueString()))
-					}
-				} else if nic != nil {
-					sgIDs := make([]string, len(nic.SGIDs))
-					copy(sgIDs, nic.SGIDs)
-					sort.Strings(sgIDs)
-					for _, sg := range sgIDs {
-						sgVals = append(sgVals, types.StringValue(sg))
-					}
+		networkAttachmentAttrTypes := helper.NetworkAttachmentAttrTypes()
+
+		hasExplicitPrimary := false
+		for _, p := range planNetworkAttachments {
+			if !p.Primary.IsNull() && !p.Primary.IsUnknown() && p.Primary.ValueBool() {
+				hasExplicitPrimary = true
+				break
+			}
+		}
+
+		ordered := make([]attr.Value, 0, len(planNetworkAttachments))
+		for idx, p := range planNetworkAttachments {
+			nid := p.NetworkID.ValueString()
+			nic := nicMap[nid]
+
+			if nic == nil {
+				// NIC has not materialized yet (e.g. partial provisioning during BUILD):
+				// preserve planned values so apply remains consistent with the plan.
+				if isExplicitlyEmptyList(ctx, p.SecurityGroupIDs) {
+					defaultSGs[nid] = defaultSGState{Pending: isBuildCreate}
 				}
-				sgList, d := types.ListValue(types.StringType, sgVals)
-				diags.Append(d...)
-
-				// IP address from NIC if available
 				ipAddress := types.StringNull()
-				if nic != nil && len(nic.Addresses) > 0 {
-					ipAddress = types.StringValue(nic.Addresses[0])
+				if !p.IPAddress.IsNull() && !p.IPAddress.IsUnknown() {
+					ipAddress = p.IPAddress
 				}
-
-				// Extract floating IP information if associated
-				floatingIPID := p.FloatingIPID
-				floatingIPAddress := types.StringNull()
-				if nic != nil && nic.FloatingIP != nil {
-					floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
+				primary := types.BoolValue(false)
+				if !p.Primary.IsNull() && !p.Primary.IsUnknown() {
+					primary = p.Primary
+				} else if !hasExplicitPrimary && idx == 0 {
+					primary = types.BoolValue(true)
+				}
+				sgList := types.ListNull(types.StringType)
+				if !p.SecurityGroupIDs.IsNull() && !p.SecurityGroupIDs.IsUnknown() {
+					sgList = p.SecurityGroupIDs
+				}
+				floatingIPID := types.StringNull()
+				if !p.FloatingIPID.IsNull() && !p.FloatingIPID.IsUnknown() {
+					floatingIPID = p.FloatingIPID
 				}
 
 				attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 					"network_id":         types.StringValue(nid),
 					"ip_address":         ipAddress,
-					"primary":            types.BoolValue(p.Primary.ValueBool()),
+					"primary":            primary,
 					"security_group_ids": sgList,
 					"floating_ip_id":     floatingIPID,
-					"floating_ip":        floatingIPAddress,
+					"floating_ip":        types.StringNull(),
 				})
-				diags.Append(d...)
+				resp.Diagnostics.Append(d...)
 				ordered = append(ordered, attObj)
-				// Remove from nicMap so remaining NICs can be appended later
-				delete(nicMap, nid)
+				continue
 			}
 
-			// Append any NICs not present in the plan (sorted by NetworkID)
-			remaining := make([]*servermodels.ServerNIC, 0, len(nicMap))
-			for _, nic := range nicMap {
-				remaining = append(remaining, nic)
-			}
-			// Deterministic sort
-			if len(remaining) > 1 {
-				sort.SliceStable(remaining, func(i, j int) bool {
-					return remaining[i].NetworkID < remaining[j].NetworkID
-				})
-			}
-			for _, nic := range remaining {
-				sgIDs := make([]string, len(nic.SGIDs))
-				copy(sgIDs, nic.SGIDs)
-				sort.Strings(sgIDs)
+			// security_group_ids is Optional (not Computed): preserve the planned value
+			// (whether omitted/null, empty [], or explicit IDs) so apply never conflicts
+			// with a default security group attached by the VPS API.
+			sgList := p.SecurityGroupIDs
+			if p.SecurityGroupIDs.IsUnknown() {
+				sgIDs := sortedCopy(nic.SGIDs)
 				sgVals := make([]attr.Value, 0, len(sgIDs))
 				for _, sg := range sgIDs {
 					sgVals = append(sgVals, types.StringValue(sg))
 				}
-				sgList, d := types.ListValue(types.StringType, sgVals)
-				diags.Append(d...)
-
-				ipAddress := types.StringNull()
-				if len(nic.Addresses) > 0 {
-					ipAddress = types.StringValue(nic.Addresses[0])
+				var listDiags diag.Diagnostics
+				sgList, listDiags = types.ListValue(types.StringType, sgVals)
+				resp.Diagnostics.Append(listDiags...)
+			} else if isExplicitlyEmptyList(ctx, p.SecurityGroupIDs) {
+				if len(nic.SGIDs) > 0 {
+					// Record platform-assigned default security groups for explicitly empty []
+					// so Read can distinguish defaults from externally attached security groups.
+					if defIDs, ok := extractAuthoritativeDefaultSGIDs(nic); ok {
+						defaultSGs[nid] = defaultSGState{IDs: defIDs}
+					}
+				} else if isBuildCreate {
+					// NIC exists during BUILD, but default security groups have not materialized yet.
+					defaultSGs[nid] = defaultSGState{Pending: true}
+				} else {
+					defaultSGs[nid] = defaultSGState{}
 				}
-
-				// Extract floating IP information if associated
-				floatingIPID := types.StringNull()
-				floatingIPAddress := types.StringNull()
-				if nic.FloatingIP != nil {
-					floatingIPID = types.StringValue(nic.FloatingIP.ID)
-					floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
-				}
-
-				attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
-					"network_id":         types.StringValue(nic.NetworkID),
-					"ip_address":         ipAddress,
-					"primary":            types.BoolValue(false),
-					"security_group_ids": sgList,
-					"floating_ip_id":     floatingIPID,
-					"floating_ip":        floatingIPAddress,
-				})
-				diags.Append(d...)
-				ordered = append(ordered, attObj)
 			}
 
-			// Build final list and set on state
-			networkAttachmentList, d := types.ListValue(
-				types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
-				ordered,
-			)
-			diags.Append(d...)
-			if !d.HasError() {
-				state.NetworkAttachment = networkAttachmentList
+			ipAddress := types.StringNull()
+			if len(nic.Addresses) > 0 {
+				ipAddress = types.StringValue(nic.Addresses[0])
+			} else if !p.IPAddress.IsNull() && !p.IPAddress.IsUnknown() {
+				ipAddress = p.IPAddress
 			}
+
+			floatingIPID := p.FloatingIPID
+			floatingIPAddress := types.StringNull()
+			if nic.FloatingIP != nil {
+				floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
+			}
+
+			attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
+				"network_id":         types.StringValue(nid),
+				"ip_address":         ipAddress,
+				"primary":            types.BoolValue(p.Primary.ValueBool()),
+				"security_group_ids": sgList,
+				"floating_ip_id":     floatingIPID,
+				"floating_ip":        floatingIPAddress,
+			})
+			resp.Diagnostics.Append(d...)
+			ordered = append(ordered, attObj)
+			delete(nicMap, nid)
+		}
+
+		// Append any NICs not present in the plan (sorted by NetworkID).
+		remaining := make([]*servermodels.ServerNIC, 0, len(nicMap))
+		for _, nic := range nicMap {
+			remaining = append(remaining, nic)
+		}
+		if len(remaining) > 1 {
+			sort.SliceStable(remaining, func(i, j int) bool {
+				return remaining[i].NetworkID < remaining[j].NetworkID
+			})
+		}
+		for _, nic := range remaining {
+			sgIDs := make([]string, len(nic.SGIDs))
+			copy(sgIDs, nic.SGIDs)
+			sort.Strings(sgIDs)
+			sgVals := make([]attr.Value, 0, len(sgIDs))
+			for _, sg := range sgIDs {
+				sgVals = append(sgVals, types.StringValue(sg))
+			}
+			sgList, d := types.ListValue(types.StringType, sgVals)
+			resp.Diagnostics.Append(d...)
+
+			ipAddress := types.StringNull()
+			if len(nic.Addresses) > 0 {
+				ipAddress = types.StringValue(nic.Addresses[0])
+			}
+
+			floatingIPID := types.StringNull()
+			floatingIPAddress := types.StringNull()
+			if nic.FloatingIP != nil {
+				floatingIPID = types.StringValue(nic.FloatingIP.ID)
+				floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
+			}
+
+			attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
+				"network_id":         types.StringValue(nic.NetworkID),
+				"ip_address":         ipAddress,
+				"primary":            types.BoolValue(false),
+				"security_group_ids": sgList,
+				"floating_ip_id":     floatingIPID,
+				"floating_ip":        floatingIPAddress,
+			})
+			resp.Diagnostics.Append(d...)
+			ordered = append(ordered, attObj)
+		}
+
+		networkAttachmentList, d := types.ListValue(
+			types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
+			ordered,
+		)
+		resp.Diagnostics.Append(d...)
+		if !d.HasError() {
+			state.NetworkAttachment = networkAttachmentList
 		}
 	}
 
-	// Preserve user-provided values that aren't returned by API
-	// NOTE: wait_for_active, wait_for_deleted and timeouts are runtime-only
-	// Preserve user-provided values that aren't returned by API
+	resp.Diagnostics.Append(saveDefaultSecurityGroupIDs(ctx, resp.Private, defaultSGs)...)
+
+	// Preserve user-provided values that aren't returned by API.
 	state.UserData = plan.UserData // API doesn't return user_data for security
 	state.Password = plan.Password // API doesn't return password for security
 	state.Keypair = plan.Keypair
 
-	// Store runtime-only config in state during Create (they will be ignored during updates)
+	// Store runtime-only config in state during Create (they will be ignored during updates).
 	state.WaitForActive = plan.WaitForActive
 	state.WaitForDeleted = plan.WaitForDeleted
 	state.Timeouts = plan.Timeouts
@@ -529,8 +785,16 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 
 	// Call API
 	vpsClient := r.client.VPS()
-	server, err := vpsClient.Servers().Get(ctx, state.ID.ValueString())
+	serverRes, err := vpsClient.Servers().Get(ctx, state.ID.ValueString())
 	if err != nil {
+		if helper.IsNotFound(err) {
+			tflog.Warn(ctx, "Server not found; removing from state", map[string]interface{}{
+				"id": state.ID.ValueString(),
+			})
+			resp.State.RemoveResource(ctx)
+			return
+		}
+
 		resp.Diagnostics.AddError(
 			"Read Error",
 			fmt.Sprintf("Unable to read server: %s", err),
@@ -538,169 +802,278 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	// Map response to state
-	newState, diags := helper.MapServerToState(ctx, server)
+	if serverRes == nil || serverRes.Server == nil {
+		resp.Diagnostics.AddError(
+			"Read Error",
+			fmt.Sprintf("Server %s returned empty server response", state.ID.ValueString()),
+		)
+		return
+	}
+
+	// Handle terminal DELETED and transitional DELETING statuses explicitly.
+	if strings.EqualFold(string(serverRes.Server.Status), string(servermodels.ServerStatusDeleted)) {
+		tflog.Warn(ctx, "Server is in DELETED status; removing from state", map[string]interface{}{
+			"id": state.ID.ValueString(),
+		})
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if strings.EqualFold(string(serverRes.Server.Status), "DELETING") {
+		tflog.Info(ctx, "Server is in DELETING status; retaining state", map[string]interface{}{
+			"id": state.ID.ValueString(),
+		})
+		state.Status = types.StringValue(string(serverRes.Server.Status))
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		return
+	}
+
+	// Fetch NICs explicitly: 404 removes the server from state; non-404 fails without clearing state.
+	nics, err := serverRes.NICs().List(ctx)
+	if err != nil {
+		if helper.IsNotFound(err) {
+			tflog.Warn(ctx, "Server not found while listing NICs; removing from state", map[string]interface{}{
+				"id": state.ID.ValueString(),
+			})
+			resp.State.RemoveResource(ctx)
+			return
+		}
+
+		resp.Diagnostics.AddError(
+			"Read Error",
+			fmt.Sprintf("Unable to list NICs for server %s: %s", state.ID.ValueString(), err),
+		)
+		return
+	}
+
+	// Map response to state using pre-fetched NICs.
+	newState, diags := helper.MapServerWithNICsToState(ctx, serverRes, nics)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// Reorder network_attachment to prefer existing state order (stable across reads)
-	var prevNetworkAttachments []resourcemodels.NetworkAttachmentModel
-	if d := state.NetworkAttachment.ElementsAs(ctx, &prevNetworkAttachments, false); len(d) == 0 && len(prevNetworkAttachments) > 0 {
-		var apiNetworkAttachments []resourcemodels.NetworkAttachmentModel
-		if d2 := newState.NetworkAttachment.ElementsAs(ctx, &apiNetworkAttachments, false); len(d2) == 0 {
-			// Build map from network_id -> attachment
-			nicMap := make(map[string]resourcemodels.NetworkAttachmentModel, len(apiNetworkAttachments))
-			for _, a := range apiNetworkAttachments {
-				nicMap[a.NetworkID.ValueString()] = a
-			}
+	isBuild := strings.EqualFold(string(serverRes.Server.Status), string(servermodels.ServerStatusBuild))
+	if len(nics) == 0 && isBuild {
+		// Retain prior network_attachment while server is still BUILD and NICs are not yet ready.
+		newState.NetworkAttachment = state.NetworkAttachment
+	} else {
+		// Reorder network_attachment to prefer existing state order (stable across reads).
+		var prevNetworkAttachments []resourcemodels.NetworkAttachmentModel
+		if d := state.NetworkAttachment.ElementsAs(ctx, &prevNetworkAttachments, false); len(d) == 0 && len(prevNetworkAttachments) > 0 {
+			var apiNetworkAttachments []resourcemodels.NetworkAttachmentModel
+			if d2 := newState.NetworkAttachment.ElementsAs(ctx, &apiNetworkAttachments, false); len(d2) == 0 {
+				nicMap := make(map[string]resourcemodels.NetworkAttachmentModel, len(apiNetworkAttachments))
+				for _, a := range apiNetworkAttachments {
+					nicMap[a.NetworkID.ValueString()] = a
+				}
+				rawNICMap := make(map[string]*servermodels.ServerNIC, len(nics))
+				for _, rawNIC := range nics {
+					rawNICMap[rawNIC.NetworkID] = rawNIC
+				}
 
-			networkAttachmentAttrTypes := map[string]attr.Type{
-				"network_id":         types.StringType,
-				"ip_address":         types.StringType,
-				"primary":            types.BoolType,
-				"security_group_ids": types.ListType{ElemType: types.StringType},
-				"floating_ip_id":     types.StringType,
-				"floating_ip":        types.StringType,
-			}
+				networkAttachmentAttrTypes := helper.NetworkAttachmentAttrTypes()
+				defaultSGs, privDiags := loadDefaultSecurityGroupIDs(ctx, req.Private)
+				resp.Diagnostics.Append(privDiags...)
+				defaultsUpdated := false
 
-			ordered := make([]attr.Value, 0, len(apiNetworkAttachments))
-			// Add attachments in previous state order when possible
-			for _, p := range prevNetworkAttachments {
-				nid := p.NetworkID.ValueString()
-				if nic, ok := nicMap[nid]; ok {
-					// Prefer previous state's security group ordering when possible to avoid spurious diffs.
-					// Use previous state's ordering filtered by what's actually present in the API; append any
-					// remaining API SGs deterministically (sorted).
-					sgVals := make([]attr.Value, 0)
-					var prevSGs []types.String
-					if d := p.SecurityGroupIDs.ElementsAs(ctx, &prevSGs, false); len(d) == 0 && len(prevSGs) > 0 {
-						// Build set of SG IDs returned by API for this NIC
+				ordered := make([]attr.Value, 0, len(prevNetworkAttachments))
+				for _, p := range prevNetworkAttachments {
+					nid := p.NetworkID.ValueString()
+					if nic, ok := nicMap[nid]; ok {
 						var apiSGs []types.String
-						resp.Diagnostics.Append(nic.SecurityGroupIDs.ElementsAs(ctx, &apiSGs, false)...) // append errors if any
-						apiSet := make(map[string]struct{}, len(apiSGs))
-						for _, s := range apiSGs {
-							apiSet[s.ValueString()] = struct{}{}
-						}
-						// Add in previous state's order when present in the API
-						for _, s := range prevSGs {
-							if _, ok := apiSet[s.ValueString()]; ok {
-								sgVals = append(sgVals, types.StringValue(s.ValueString()))
-								delete(apiSet, s.ValueString())
-							}
-						}
-						// Append any remaining API SGs deterministically (sorted)
-						if len(apiSet) > 0 {
-							remaining := make([]string, 0, len(apiSet))
-							for s := range apiSet {
-								remaining = append(remaining, s)
-							}
-							sort.Strings(remaining)
-							for _, s := range remaining {
-								sgVals = append(sgVals, types.StringValue(s))
-							}
-						}
-					} else {
-						// Fallback: use API SGs sorted deterministically
-						var apiSGs []types.String
-						resp.Diagnostics.Append(nic.SecurityGroupIDs.ElementsAs(ctx, &apiSGs, false)...) // append errors if any
-						sgStrings := make([]string, len(apiSGs))
+						resp.Diagnostics.Append(nic.SecurityGroupIDs.ElementsAs(ctx, &apiSGs, false)...)
+						apiSGStrings := make([]string, len(apiSGs))
 						for i, sg := range apiSGs {
+							apiSGStrings[i] = sg.ValueString()
+						}
+						sort.Strings(apiSGStrings)
+
+						var prevSGs []types.String
+						prevSGDiags := p.SecurityGroupIDs.ElementsAs(ctx, &prevSGs, false)
+
+						var sgList types.List
+						if isBuild && len(apiSGs) == 0 {
+							// Retain prior security_group_ids while NIC security groups have not materialized during BUILD.
+							sgList = p.SecurityGroupIDs
+						} else if p.SecurityGroupIDs.IsNull() {
+							// security_group_ids was omitted (unmanaged): preserve null so platform defaults do not cause diffs.
+							sgList = p.SecurityGroupIDs
+						} else if !p.SecurityGroupIDs.IsUnknown() && len(prevSGDiags) == 0 && len(prevSGs) == 0 {
+							// security_group_ids was explicitly []: while pending from async creation,
+							// only accept SGs authoritatively identified by VPS as "default" (or empty on ACTIVE);
+							// otherwise surface any ambiguous or external SGs as drift.
+							entry, hasEntry := defaultSGs[nid]
+							if hasEntry && entry.Pending {
+								if len(apiSGStrings) == 0 {
+									defaultSGs[nid] = defaultSGState{IDs: nil, Pending: false}
+									defaultsUpdated = true
+									sgList = p.SecurityGroupIDs
+								} else if isAuthoritativeDefaultSGs(rawNICMap[nid], apiSGStrings) {
+									defaultSGs[nid] = defaultSGState{IDs: apiSGStrings, Pending: false}
+									defaultsUpdated = true
+									sgList = p.SecurityGroupIDs
+								} else {
+									// Cannot confirm observed SGs are exclusively platform defaults: clear pending
+									// and surface observed SGs so Terraform reports the potential drift.
+									defaultSGs[nid] = defaultSGState{IDs: nil, Pending: false}
+									defaultsUpdated = true
+									sgVals := make([]attr.Value, 0, len(apiSGStrings))
+									for _, sg := range apiSGStrings {
+										sgVals = append(sgVals, types.StringValue(sg))
+									}
+									var listDiags diag.Diagnostics
+									sgList, listDiags = types.ListValue(types.StringType, sgVals)
+									resp.Diagnostics.Append(listDiags...)
+								}
+							} else if equalStringSlices(apiSGStrings, entry.IDs) {
+								sgList = p.SecurityGroupIDs
+							} else {
+								sgVals := make([]attr.Value, 0, len(apiSGStrings))
+								for _, sg := range apiSGStrings {
+									sgVals = append(sgVals, types.StringValue(sg))
+								}
+								var listDiags diag.Diagnostics
+								sgList, listDiags = types.ListValue(types.StringType, sgVals)
+								resp.Diagnostics.Append(listDiags...)
+							}
+						} else {
+							sgVals := make([]attr.Value, 0)
+							if len(prevSGDiags) == 0 && len(prevSGs) > 0 {
+								apiSet := make(map[string]struct{}, len(apiSGs))
+								for _, s := range apiSGs {
+									apiSet[s.ValueString()] = struct{}{}
+								}
+								for _, s := range prevSGs {
+									if _, ok := apiSet[s.ValueString()]; ok {
+										sgVals = append(sgVals, types.StringValue(s.ValueString()))
+										delete(apiSet, s.ValueString())
+									}
+								}
+								if len(apiSet) > 0 {
+									remaining := make([]string, 0, len(apiSet))
+									for s := range apiSet {
+										remaining = append(remaining, s)
+									}
+									sort.Strings(remaining)
+									for _, s := range remaining {
+										sgVals = append(sgVals, types.StringValue(s))
+									}
+								}
+							} else {
+								for _, sg := range apiSGStrings {
+									sgVals = append(sgVals, types.StringValue(sg))
+								}
+							}
+							var listDiags diag.Diagnostics
+							sgList, listDiags = types.ListValue(types.StringType, sgVals)
+							resp.Diagnostics.Append(listDiags...)
+						}
+
+						ipAddress := types.StringNull()
+						if !nic.IPAddress.IsNull() {
+							ipAddress = nic.IPAddress
+						} else if isBuild && !p.IPAddress.IsNull() && !p.IPAddress.IsUnknown() {
+							// Retain prior IP address while NIC address has not materialized during BUILD.
+							ipAddress = p.IPAddress
+						}
+
+						primary := types.BoolValue(nic.Primary.ValueBool())
+						if isBuild && !p.Primary.IsNull() && !p.Primary.IsUnknown() {
+							primary = p.Primary
+						}
+
+						attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
+							"network_id":         types.StringValue(nid),
+							"ip_address":         ipAddress,
+							"primary":            primary,
+							"security_group_ids": sgList,
+							"floating_ip_id":     nic.FloatingIPID,
+							"floating_ip":        nic.FloatingIP,
+						})
+						resp.Diagnostics.Append(d...)
+						ordered = append(ordered, attObj)
+						delete(nicMap, nid)
+					} else if isBuild {
+						// Preserve prior attachment for NICs that have not materialized yet during BUILD.
+						attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
+							"network_id":         p.NetworkID,
+							"ip_address":         p.IPAddress,
+							"primary":            p.Primary,
+							"security_group_ids": p.SecurityGroupIDs,
+							"floating_ip_id":     p.FloatingIPID,
+							"floating_ip":        p.FloatingIP,
+						})
+						resp.Diagnostics.Append(d...)
+						ordered = append(ordered, attObj)
+					}
+				}
+
+				if len(nicMap) > 0 {
+					remaining := make([]resourcemodels.NetworkAttachmentModel, 0, len(nicMap))
+					for _, nic := range nicMap {
+						remaining = append(remaining, nic)
+					}
+					if len(remaining) > 1 {
+						sort.SliceStable(remaining, func(i, j int) bool {
+							return remaining[i].NetworkID.ValueString() < remaining[j].NetworkID.ValueString()
+						})
+					}
+					for _, nic := range remaining {
+						var sgListVals []types.String
+						resp.Diagnostics.Append(nic.SecurityGroupIDs.ElementsAs(ctx, &sgListVals, false)...)
+						sgStrings := make([]string, len(sgListVals))
+						for i, sg := range sgListVals {
 							sgStrings[i] = sg.ValueString()
 						}
 						sort.Strings(sgStrings)
+						sgVals := make([]attr.Value, 0, len(sgStrings))
 						for _, sg := range sgStrings {
 							sgVals = append(sgVals, types.StringValue(sg))
 						}
-					}
-					sgList, d := types.ListValue(types.StringType, sgVals)
-					resp.Diagnostics.Append(d...)
+						sgList, d := types.ListValue(types.StringType, sgVals)
+						resp.Diagnostics.Append(d...)
 
-					ipAddress := types.StringNull()
-					if !nic.IPAddress.IsNull() {
-						ipAddress = nic.IPAddress
-					}
+						ipAddress := types.StringNull()
+						if !nic.IPAddress.IsNull() {
+							ipAddress = nic.IPAddress
+						}
 
-					attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
-						"network_id":         types.StringValue(nid),
-						"ip_address":         ipAddress,
-						"primary":            types.BoolValue(nic.Primary.ValueBool()),
-						"security_group_ids": sgList,
-						"floating_ip_id":     nic.FloatingIPID,
-						"floating_ip":        nic.FloatingIP,
-					})
-					resp.Diagnostics.Append(d...)
-					ordered = append(ordered, attObj)
-					delete(nicMap, nid)
+						attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
+							"network_id":         types.StringValue(nic.NetworkID.ValueString()),
+							"ip_address":         ipAddress,
+							"primary":            types.BoolValue(nic.Primary.ValueBool()),
+							"security_group_ids": sgList,
+							"floating_ip_id":     nic.FloatingIPID,
+							"floating_ip":        nic.FloatingIP,
+						})
+						resp.Diagnostics.Append(d...)
+						ordered = append(ordered, attObj)
+					}
 				}
-			}
 
-			// Append any NICs not present in the previous state (sorted by NetworkID)
-			if len(nicMap) > 0 {
-				remaining := make([]resourcemodels.NetworkAttachmentModel, 0, len(nicMap))
-				for _, nic := range nicMap {
-					remaining = append(remaining, nic)
-				}
-				if len(remaining) > 1 {
-					sort.SliceStable(remaining, func(i, j int) bool {
-						return remaining[i].NetworkID.ValueString() < remaining[j].NetworkID.ValueString()
-					})
-				}
-				for _, nic := range remaining {
-					var sgListVals []types.String
-					resp.Diagnostics.Append(nic.SecurityGroupIDs.ElementsAs(ctx, &sgListVals, false)...) // append errors if any
-					// Sort SG IDs to ensure deterministic ordering
-					sgStrings := make([]string, len(sgListVals))
-					for i, sg := range sgListVals {
-						sgStrings[i] = sg.ValueString()
-					}
-					sort.Strings(sgStrings)
-					sgVals := make([]attr.Value, 0, len(sgStrings))
-					for _, sg := range sgStrings {
-						sgVals = append(sgVals, types.StringValue(sg))
-					}
-					sgList, d := types.ListValue(types.StringType, sgVals)
+				if len(ordered) > 0 {
+					networkAttachmentList, d := types.ListValue(
+						types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
+						ordered,
+					)
 					resp.Diagnostics.Append(d...)
-
-					ipAddress := types.StringNull()
-					if !nic.IPAddress.IsNull() {
-						ipAddress = nic.IPAddress
+					if !d.HasError() {
+						newState.NetworkAttachment = networkAttachmentList
 					}
-
-					attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
-						"network_id":         types.StringValue(nic.NetworkID.ValueString()),
-						"ip_address":         ipAddress,
-						"primary":            types.BoolValue(nic.Primary.ValueBool()),
-						"security_group_ids": sgList,
-						"floating_ip_id":     nic.FloatingIPID,
-						"floating_ip":        nic.FloatingIP,
-					})
-					resp.Diagnostics.Append(d...)
-					ordered = append(ordered, attObj)
 				}
-			}
-
-			// Build final list and set on newState
-			if len(ordered) > 0 {
-				networkAttachmentList, d := types.ListValue(
-					types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
-					ordered,
-				)
-				resp.Diagnostics.Append(d...)
-				if !d.HasError() {
-					newState.NetworkAttachment = networkAttachmentList
+				if defaultsUpdated {
+					resp.Diagnostics.Append(saveDefaultSecurityGroupIDs(ctx, resp.Private, defaultSGs)...)
 				}
 			}
 		}
 	}
 
-	// Preserve user-provided values that aren't returned by API
+	// Preserve user-provided values that aren't returned by API.
 	newState.UserData = state.UserData
 	newState.Password = state.Password
 	newState.Keypair = state.Keypair
 
-	// Preserve runtime-only config from existing state
+	// Preserve runtime-only config from existing state.
 	newState.WaitForActive = state.WaitForActive
 	newState.WaitForDeleted = state.WaitForDeleted
 	newState.Timeouts = state.Timeouts
@@ -722,7 +1095,7 @@ func (r *ServerResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	// Get VPS client for operations
 	vpsClient := r.client.VPS()
 
-	// Disassociate all floating IPs before deletion (T025)
+	// Disassociate all floating IPs owned by this server before deletion (T025).
 	var networkAttachments []resourcemodels.NetworkAttachmentModel
 	resp.Diagnostics.Append(state.NetworkAttachment.ElementsAs(ctx, &networkAttachments, false)...)
 	if !resp.Diagnostics.HasError() {
@@ -733,7 +1106,7 @@ func (r *ServerResource) Delete(ctx context.Context, req resource.DeleteRequest,
 			}
 		}
 		if len(floatingIPIDs) > 0 {
-			resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServer(ctx, vpsClient.FloatingIPs(), floatingIPIDs)...)
+			resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServer(ctx, vpsClient.FloatingIPs(), state.ID.ValueString(), floatingIPIDs)...)
 			if resp.Diagnostics.HasError() {
 				return
 			}
@@ -743,6 +1116,13 @@ func (r *ServerResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	// Call API
 	err := vpsClient.Servers().Delete(ctx, state.ID.ValueString())
 	if err != nil {
+		if helper.IsNotFound(err) {
+			tflog.Warn(ctx, "Server already deleted; skipping delete wait", map[string]interface{}{
+				"id": state.ID.ValueString(),
+			})
+			return
+		}
+
 		resp.Diagnostics.AddError(
 			"Delete Error",
 			fmt.Sprintf("Unable to delete server: %s", err),
@@ -1071,7 +1451,7 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 				tflog.Debug(ctx, "Disassociating floating IPs during update", map[string]interface{}{
 					"count": len(floatingIPsToDisassociate),
 				})
-				resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServer(ctx, vpsClient.FloatingIPs(), floatingIPsToDisassociate)...)
+				resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServer(ctx, vpsClient.FloatingIPs(), state.ID.ValueString(), floatingIPsToDisassociate)...)
 				if resp.Diagnostics.HasError() {
 					return
 				}
@@ -1129,101 +1509,105 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 			}
 		}
 
-		// Map updated server state
-		newState, diags := helper.MapServerToState(ctx, serverRes)
-		resp.Diagnostics.Append(diags...)
+		// Fetch updated NICs once and fail with Error Diagnostic if retrieval fails.
+		nics, err := serverRes.NICs().List(ctx)
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Update Error",
+				fmt.Sprintf("Server updated but unable to list server NICs: %s", err),
+			)
+			return
+		}
+
+		// Map updated server state using fetched NICs.
+		newState, mapDiags := helper.MapServerWithNICsToState(ctx, serverRes, nics)
+		resp.Diagnostics.Append(mapDiags...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
 
-		// Reorder network_attachment to match plan order (to avoid spurious diffs)
-		// This is critical after adding/removing NICs to ensure computed fields (IP addresses) are correct
-		// Note: planNetworkAttachments already extracted earlier for floating IP change detection
+		// Reorder network_attachment to match plan order (to avoid spurious diffs).
 		if len(planNetworkAttachments) > 0 {
-			// Fetch fresh NICs
-			nics, err := serverRes.NICs().List(ctx)
-			if err == nil {
-				nicMap := make(map[string]*servermodels.ServerNIC, len(nics))
-				for _, nic := range nics {
-					nicMap[nic.NetworkID] = nic
-				}
-
-				networkAttachmentAttrTypes := map[string]attr.Type{
-					"network_id":         types.StringType,
-					"ip_address":         types.StringType,
-					"primary":            types.BoolType,
-					"security_group_ids": types.ListType{ElemType: types.StringType},
-					"floating_ip_id":     types.StringType,
-					"floating_ip":        types.StringType,
-				}
-
-				ordered := make([]attr.Value, 0, len(planNetworkAttachments))
-				// Add attachments in plan order
-				for _, p := range planNetworkAttachments {
-					nid := p.NetworkID.ValueString()
-					nic := nicMap[nid]
-					if nic == nil {
-						// NIC not found - this shouldn't happen after successful add, but handle gracefully
-						tflog.Warn(ctx, "NIC not found for planned network after update", map[string]interface{}{"network_id": nid})
-						continue
-					}
-
-					// Map SecurityGroupIDs: prefer plan-specified order if present
-					sgVals := make([]attr.Value, 0)
-					var planSGs []types.String
-					if d := p.SecurityGroupIDs.ElementsAs(ctx, &planSGs, false); len(d) == 0 && len(planSGs) > 0 {
-						for _, sg := range planSGs {
-							sgVals = append(sgVals, types.StringValue(sg.ValueString()))
-						}
-					} else {
-						sgIDs := make([]string, len(nic.SGIDs))
-						copy(sgIDs, nic.SGIDs)
-						sort.Strings(sgIDs)
-						for _, sg := range sgIDs {
-							sgVals = append(sgVals, types.StringValue(sg))
-						}
-					}
-					sgList, d := types.ListValue(types.StringType, sgVals)
-					diags.Append(d...)
-
-					// IP address from NIC (this is the critical part - use actual assigned IP)
-					ipAddress := types.StringNull()
-					if len(nic.Addresses) > 0 {
-						ipAddress = types.StringValue(nic.Addresses[0])
-					}
-
-					// Extract floating IP info from NIC (computed from actual server state)
-					floatingIPID := types.StringNull()
-					floatingIPAddress := types.StringNull()
-					if nic.FloatingIP != nil {
-						floatingIPID = types.StringValue(nic.FloatingIP.ID)
-						floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
-					}
-
-					attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
-						"network_id":         types.StringValue(nid),
-						"ip_address":         ipAddress,
-						"primary":            types.BoolValue(p.Primary.ValueBool()),
-						"security_group_ids": sgList,
-						"floating_ip_id":     floatingIPID,
-						"floating_ip":        floatingIPAddress,
-					})
-					diags.Append(d...)
-					ordered = append(ordered, attObj)
-					// Remove from nicMap so remaining NICs can be appended later (if any)
-					delete(nicMap, nid)
-				}
-
-				// Build final list and set on newState
-				networkAttachmentList, d := types.ListValue(
-					types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
-					ordered,
-				)
-				diags.Append(d...)
-				if !d.HasError() {
-					newState.NetworkAttachment = networkAttachmentList
-				}
+			nicMap := make(map[string]*servermodels.ServerNIC, len(nics))
+			for _, nic := range nics {
+				nicMap[nic.NetworkID] = nic
 			}
+
+			networkAttachmentAttrTypes := helper.NetworkAttachmentAttrTypes()
+			prevDefaults, privDiags := loadDefaultSecurityGroupIDs(ctx, req.Private)
+			resp.Diagnostics.Append(privDiags...)
+			createdNetworks := make(map[string]struct{}, len(updateCtx.NetworksToCreate))
+			for _, nc := range updateCtx.NetworksToCreate {
+				createdNetworks[nc.NetworkID] = struct{}{}
+			}
+			nextDefaults := make(map[string]defaultSGState)
+
+			ordered := make([]attr.Value, 0, len(planNetworkAttachments))
+			for _, p := range planNetworkAttachments {
+				nid := p.NetworkID.ValueString()
+				nic := nicMap[nid]
+				if nic == nil {
+					tflog.Warn(ctx, "NIC not found for planned network after update", map[string]interface{}{"network_id": nid})
+					continue
+				}
+
+				sgList := p.SecurityGroupIDs
+				if p.SecurityGroupIDs.IsUnknown() {
+					sgIDs := sortedCopy(nic.SGIDs)
+					sgVals := make([]attr.Value, 0, len(sgIDs))
+					for _, sg := range sgIDs {
+						sgVals = append(sgVals, types.StringValue(sg))
+					}
+					var listDiags diag.Diagnostics
+					sgList, listDiags = types.ListValue(types.StringType, sgVals)
+					resp.Diagnostics.Append(listDiags...)
+				} else if isExplicitlyEmptyList(ctx, p.SecurityGroupIDs) {
+					if _, isNewNIC := createdNetworks[nid]; isNewNIC {
+						// Record newly assigned platform defaults only for newly created NICs.
+						if defIDs, ok := extractAuthoritativeDefaultSGIDs(nic); ok {
+							nextDefaults[nid] = defaultSGState{IDs: defIDs}
+						}
+					} else if prev, ok := prevDefaults[nid]; ok {
+						// Preserve the previously recorded baseline for existing NICs so external
+						// SGs or unpropagated removals are never blindly trusted as defaults.
+						nextDefaults[nid] = prev
+					}
+				}
+
+				ipAddress := types.StringNull()
+				if len(nic.Addresses) > 0 {
+					ipAddress = types.StringValue(nic.Addresses[0])
+				}
+
+				floatingIPID := types.StringNull()
+				floatingIPAddress := types.StringNull()
+				if nic.FloatingIP != nil {
+					floatingIPID = types.StringValue(nic.FloatingIP.ID)
+					floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
+				}
+
+				attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
+					"network_id":         types.StringValue(nid),
+					"ip_address":         ipAddress,
+					"primary":            types.BoolValue(p.Primary.ValueBool()),
+					"security_group_ids": sgList,
+					"floating_ip_id":     floatingIPID,
+					"floating_ip":        floatingIPAddress,
+				})
+				resp.Diagnostics.Append(d...)
+				ordered = append(ordered, attObj)
+				delete(nicMap, nid)
+			}
+
+			networkAttachmentList, d := types.ListValue(
+				types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
+				ordered,
+			)
+			resp.Diagnostics.Append(d...)
+			if !d.HasError() {
+				newState.NetworkAttachment = networkAttachmentList
+			}
+			resp.Diagnostics.Append(saveDefaultSecurityGroupIDs(ctx, resp.Private, nextDefaults)...)
 		}
 
 		// Preserve user-provided values that aren't returned by API
@@ -1270,8 +1654,18 @@ func (r *ServerResource) ImportState(ctx context.Context, req resource.ImportSta
 		return
 	}
 
+	// Fetch NICs explicitly and fail import if NIC retrieval fails.
+	nics, err := serverRes.NICs().List(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"Import Error",
+			fmt.Sprintf("Unable to list NICs for server %s: %s", serverID, err),
+		)
+		return
+	}
+
 	// Build state from server response
-	state, diags := helper.MapServerToState(ctx, serverRes)
+	state, diags := helper.MapServerWithNICsToState(ctx, serverRes, nics)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return

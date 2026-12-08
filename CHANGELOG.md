@@ -1,3 +1,19 @@
+## 0.0.2-alpha
+
+BUG FIXES:
+
+- Handle external resource deletion drift consistently across `zillaforge_server`, `zillaforge_floating_ip`, `zillaforge_keypair`, and `zillaforge_security_group`:
+  - Classify HTTP `404`, `409`, `401`/`403`, and transient server/network errors structurally via `*cloudsdk.SDKError` (`internal/vps/helper/errors.go`) instead of error-message substring matching.
+  - Remove resources from Terraform state without error during `Read` on confirmed HTTP `404` (and terminal `DELETED` server status), retain `DELETING` servers in state without error, and preserve state while surfacing Error Diagnostics on `401`/`403`/`400`/`409`/`5xx`/network failures.
+  - Treat confirmed HTTP `404` during `Delete` as idempotent completion across all four managed resources while preserving non-`404` errors (`400`/`409` dependency rejections, auth, and server errors). Keep `zillaforge_floating_ip` `Delete` calling `FloatingIPs().Delete` directly without auto-disassociation.
+  - Harden inline floating IP disassociation (`DisassociateFloatingIPsForServer`) in `zillaforge_server` `Delete` and `Update` to verify ownership (`DeviceType == "server" && DeviceID == serverID`) via `Get` before calling `Disassociate`, skipping `404`, detached, or reassigned floating IPs without disturbing other servers.
+  - Fix `WaitForServerDeleted` to complete strictly on confirmed HTTP `404`, fail immediately on non-transient errors (`401`/`403`/`400`/`409`/canceled/client request errors), and retry transient `429`/`5xx`/network/timeout errors until timeout.
+  - Fix `zillaforge_server` NIC retrieval in `Read` (`404` removes state, non-`404` fails without wiping `network_attachment`), reject `wait_for_active = false` combined with `network_attachment.floating_ip_id` before server creation, and preserve created server ID and planned `network_attachment` during async `Create` (`wait_for_active = false`) when NICs are empty or NIC retrieval fails.
+
+DOCUMENTATION:
+
+- Align `zillaforge_server` schema descriptions (`keypair`, `password`, `user_data`), usage examples (`examples/resources/zillaforge_server/resource.tf`), and generated documentation (`docs/resources/server.md`) with the verified runtime wire contract (`keypair_id`, single-Base64 `password` and `boot_script`).
+
 ## 0.1.0 (Unreleased)
 
 FEATURES:

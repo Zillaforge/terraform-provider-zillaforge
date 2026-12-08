@@ -106,9 +106,9 @@ resource "zillaforge_server" "app" {
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
   }
 
-  keypair = zillaforge_keypair.admin.name
+  keypair = zillaforge_keypair.admin.id
 
-  user_data = base64encode(<<-EOF
+  user_data = <<-EOF
     #cloud-config
     package_update: true
     package_upgrade: true
@@ -118,7 +118,6 @@ resource "zillaforge_server" "app" {
       - systemctl enable nginx
       - systemctl start nginx
   EOF
-  )
 
   wait_for_active = true
 

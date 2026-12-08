@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"strings"
 
 	cloudsdk "github.com/Zillaforge/cloud-sdk"
 	sgmodels "github.com/Zillaforge/cloud-sdk/models/vps/securitygroups"
@@ -224,8 +223,8 @@ func (r *SecurityGroupResource) Read(ctx context.Context, req resource.ReadReque
 	vpsClient := r.client.VPS()
 	securityGroupResource, err := vpsClient.SecurityGroups().Get(ctx, state.ID.ValueString())
 	if err != nil {
-		// Check for 404
-		if strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "not found") {
+		// Check for confirmed HTTP 404.
+		if helper.IsNotFound(err) {
 			tflog.Warn(ctx, "Security group not found, removing from state", map[string]interface{}{
 				"id": state.ID.ValueString(),
 			})
@@ -392,16 +391,16 @@ func (r *SecurityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 	vpsClient := r.client.VPS()
 	err := vpsClient.SecurityGroups().Delete(ctx, state.ID.ValueString())
 	if err != nil {
-		// Check for 404 (already deleted)
-		if strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "not found") {
+		// Check for confirmed HTTP 404 (already deleted).
+		if helper.IsNotFound(err) {
 			tflog.Warn(ctx, "Security group already deleted", map[string]interface{}{
 				"id": state.ID.ValueString(),
 			})
 			return
 		}
 
-		// Check for 409 (in use by instances)
-		if strings.Contains(err.Error(), "409") || strings.Contains(err.Error(), "in use") {
+		// Check for HTTP 409 Conflict (in use by instances).
+		if helper.IsConflict(err) {
 			// Parse security group ID from error message if available
 			sgID := state.ID.ValueString()
 			errorMsg := err.Error()

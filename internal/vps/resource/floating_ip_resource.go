@@ -142,6 +142,14 @@ func (r *FloatingIPResource) Read(ctx context.Context, req resource.ReadRequest,
 	vpsClient := r.client.VPS()
 	floatingIP, err := vpsClient.FloatingIPs().Get(ctx, state.ID.ValueString())
 	if err != nil {
+		if helper.IsNotFound(err) {
+			tflog.Warn(ctx, "Floating IP not found; removing from state", map[string]interface{}{
+				"id": state.ID.ValueString(),
+			})
+			resp.State.RemoveResource(ctx)
+			return
+		}
+
 		resp.Diagnostics.AddError(
 			"Read Error",
 			fmt.Sprintf("Unable to read floating IP %s: %s", state.ID.ValueString(), err),
@@ -209,10 +217,17 @@ func (r *FloatingIPResource) Delete(ctx context.Context, req resource.DeleteRequ
 		"id": state.ID.ValueString(),
 	})
 
-	// Call API
+	// Call API directly without auto-disassociating so VPS 400/409 dependency errors protect external VMs.
 	vpsClient := r.client.VPS()
 	err := vpsClient.FloatingIPs().Delete(ctx, state.ID.ValueString())
 	if err != nil {
+		if helper.IsNotFound(err) {
+			tflog.Warn(ctx, "Floating IP already deleted", map[string]interface{}{
+				"id": state.ID.ValueString(),
+			})
+			return
+		}
+
 		resp.Diagnostics.AddError(
 			"Delete Error",
 			fmt.Sprintf("Unable to delete floating IP %s: %s", state.ID.ValueString(), err),

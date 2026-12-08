@@ -6,10 +6,12 @@ package helper
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
+	floatingipmodels "github.com/Zillaforge/cloud-sdk/models/vps/floatingips"
 	servermodels "github.com/Zillaforge/cloud-sdk/models/vps/servers"
 	vpscore "github.com/Zillaforge/cloud-sdk/modules/vps/core"
 	serversdk "github.com/Zillaforge/cloud-sdk/modules/vps/servers"
@@ -20,6 +22,29 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
+
+// ServerDeletePollInterval controls how frequently WaitForServerDeleted polls server status.
+// Tests may override this value to avoid multi-second delays.
+var ServerDeletePollInterval = 5 * time.Second
+
+// FloatingIPDisassociateClient defines the minimal floating IP client operations required
+// for ownership-verified disassociation.
+type FloatingIPDisassociateClient interface {
+	Get(context.Context, string) (*floatingipmodels.FloatingIP, error)
+	Disassociate(context.Context, string) error
+}
+
+// NetworkAttachmentAttrTypes returns the Terraform attribute type map for network_attachment objects.
+func NetworkAttachmentAttrTypes() map[string]attr.Type {
+	return map[string]attr.Type{
+		"network_id":         types.StringType,
+		"ip_address":         types.StringType,
+		"primary":            types.BoolType,
+		"security_group_ids": types.ListType{ElemType: types.StringType},
+		"floating_ip_id":     types.StringType,
+		"floating_ip":        types.StringType,
+	}
+}
 
 // BuildServerCreateRequest maps Terraform plan to cloud-SDK ServerCreateRequest.
 func BuildServerCreateRequest(ctx context.Context, plan resourcemodels.ServerResourceModel) (*servermodels.ServerCreateRequest, diag.Diagnostics) {
@@ -239,17 +264,17 @@ func BuildServerUpdateRequest(ctx context.Context, plan, state resourcemodels.Se
 	return updateCtx, diags
 }
 
-// MapServerToState maps cloud-SDK ServerResource to Terraform state.
-func MapServerToState(ctx context.Context, serverRes *serversdk.ServerResource) (resourcemodels.ServerResourceModel, diag.Diagnostics) {
+// MapServerWithNICsToState maps a cloud-SDK ServerResource and its pre-fetched NIC slice
+// into Terraform state without making additional API calls.
+func MapServerWithNICsToState(ctx context.Context, serverRes *serversdk.ServerResource, nics []*servermodels.ServerNIC) (resourcemodels.ServerResourceModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	var state resourcemodels.ServerResourceModel
 
-	// Get embedded server
-	server := serverRes.Server
-	if server == nil {
+	if serverRes == nil || serverRes.Server == nil {
 		diags.AddError("Invalid Server Resource", "ServerResource.Server is nil")
 		return state, diags
 	}
+	server := serverRes.Server
 
 	state.ID = types.StringValue(server.ID)
 	state.Name = types.StringValue(server.Name)
@@ -264,114 +289,86 @@ func MapServerToState(ctx context.Context, serverRes *serversdk.ServerResource) 
 		state.Description = types.StringNull()
 	}
 
-	// Set optional fields
 	if server.KeypairID != "" {
 		state.Keypair = types.StringValue(server.KeypairID)
 	} else {
 		state.Keypair = types.StringNull()
 	}
 
-	// Fetch NICs to populate network_attachment
-	nics, err := serverRes.NICs().List(ctx)
-	if err != nil {
-		diags.AddWarning("Failed to fetch server NICs", fmt.Sprintf("Could not retrieve network interfaces: %s", err.Error()))
-		// Set empty list
-		state.NetworkAttachment, _ = types.ListValue(
-			types.ObjectType{AttrTypes: map[string]attr.Type{
-				"network_id":         types.StringType,
-				"ip_address":         types.StringType,
-				"primary":            types.BoolType,
-				"security_group_ids": types.ListType{ElemType: types.StringType},
-				"floating_ip_id":     types.StringType,
-				"floating_ip":        types.StringType,
-			}},
-			[]attr.Value{},
-		)
-	} else {
-		// Map NICs to network_attachment blocks. Ensure deterministic ordering:
-		// - Primary NIC appears first (if API exposes IsPrimary)
-		// - Remaining NICs are sorted by NetworkID to make ordering stable
-		networkAttachmentAttrTypes := map[string]attr.Type{
-			"network_id":         types.StringType,
-			"ip_address":         types.StringType,
-			"primary":            types.BoolType,
-			"security_group_ids": types.ListType{ElemType: types.StringType},
-			"floating_ip_id":     types.StringType,
-			"floating_ip":        types.StringType,
-		}
+	networkAttachmentAttrTypes := NetworkAttachmentAttrTypes()
 
-		// Sort NICs by NetworkID for deterministic ordering
-		sort.SliceStable(nics, func(i, j int) bool {
-			return nics[i].NetworkID < nics[j].NetworkID
+	sortedNICs := make([]*servermodels.ServerNIC, len(nics))
+	copy(sortedNICs, nics)
+	sort.SliceStable(sortedNICs, func(i, j int) bool {
+		return sortedNICs[i].NetworkID < sortedNICs[j].NetworkID
+	})
+
+	networkAttachments := make([]attr.Value, len(sortedNICs))
+	for i, nic := range sortedNICs {
+		tflog.Debug(ctx, "Mapping NIC to network_attachment", map[string]interface{}{
+			"nic_id":          nic.ID,
+			"network_id":      nic.NetworkID,
+			"has_floating_ip": nic.FloatingIP != nil,
 		})
-
-		networkAttachments := make([]attr.Value, len(nics))
-		for i, nic := range nics {
-			// Log NIC information for debugging
-			tflog.Debug(ctx, "Mapping NIC to network_attachment", map[string]interface{}{
-				"nic_id":          nic.ID,
-				"network_id":      nic.NetworkID,
-				"has_floating_ip": nic.FloatingIP != nil,
+		if nic.FloatingIP != nil {
+			tflog.Debug(ctx, "NIC has floating IP", map[string]interface{}{
+				"nic_id":           nic.ID,
+				"floating_ip_id":   nic.FloatingIP.ID,
+				"floating_ip_addr": nic.FloatingIP.Address,
 			})
-			if nic.FloatingIP != nil {
-				tflog.Debug(ctx, "NIC has floating IP", map[string]interface{}{
-					"nic_id":           nic.ID,
-					"floating_ip_id":   nic.FloatingIP.ID,
-					"floating_ip_addr": nic.FloatingIP.Address,
-				})
-			}
-
-			// Map SecurityGroupIDs to types.List (sorted for deterministic ordering)
-			sgIDs := make([]string, len(nic.SGIDs))
-			copy(sgIDs, nic.SGIDs)
-			sort.Strings(sgIDs)
-			sgVals := make([]attr.Value, 0, len(sgIDs))
-			for _, sg := range sgIDs {
-				sgVals = append(sgVals, types.StringValue(sg))
-			}
-			sgList, d := types.ListValue(types.StringType, sgVals)
-			diags.Append(d...)
-
-			// Get IP address (use first address if available)
-			ipAddress := types.StringNull()
-			if len(nic.Addresses) > 0 {
-				ipAddress = types.StringValue(nic.Addresses[0])
-			}
-
-			// No API primary flag available - use first NIC as primary (fallback)
-			isPrimary := (i == 0)
-
-			// Extract floating IP information if associated
-			floatingIPID := types.StringNull()
-			floatingIPAddress := types.StringNull()
-			if nic.FloatingIP != nil {
-				floatingIPID = types.StringValue(nic.FloatingIP.ID)
-				floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
-			}
-
-			attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
-				"network_id":         types.StringValue(nic.NetworkID),
-				"ip_address":         ipAddress,
-				"primary":            types.BoolValue(isPrimary),
-				"security_group_ids": sgList,
-				"floating_ip_id":     floatingIPID,
-				"floating_ip":        floatingIPAddress,
-			})
-			diags.Append(d...)
-			networkAttachments[i] = attObj
 		}
 
-		networkAttachmentList, d := types.ListValue(
-			types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
-			networkAttachments,
-		)
+		// Map SecurityGroupIDs to types.List (sorted for deterministic ordering).
+		sgIDs := make([]string, len(nic.SGIDs))
+		copy(sgIDs, nic.SGIDs)
+		sort.Strings(sgIDs)
+		sgVals := make([]attr.Value, 0, len(sgIDs))
+		for _, sg := range sgIDs {
+			sgVals = append(sgVals, types.StringValue(sg))
+		}
+		sgList, d := types.ListValue(types.StringType, sgVals)
 		diags.Append(d...)
-		state.NetworkAttachment = networkAttachmentList
+
+		// Get IP address (use first address if available).
+		ipAddress := types.StringNull()
+		if len(nic.Addresses) > 0 {
+			ipAddress = types.StringValue(nic.Addresses[0])
+		}
+
+		// No API primary flag available - use first NIC as primary (fallback).
+		isPrimary := i == 0
+
+		// Extract floating IP information if associated.
+		floatingIPID := types.StringNull()
+		floatingIPAddress := types.StringNull()
+		if nic.FloatingIP != nil {
+			floatingIPID = types.StringValue(nic.FloatingIP.ID)
+			floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
+		}
+
+		attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
+			"network_id":         types.StringValue(nic.NetworkID),
+			"ip_address":         ipAddress,
+			"primary":            types.BoolValue(isPrimary),
+			"security_group_ids": sgList,
+			"floating_ip_id":     floatingIPID,
+			"floating_ip":        floatingIPAddress,
+		})
+		diags.Append(d...)
+		networkAttachments[i] = attObj
 	}
 
-	// Map IP addresses to list (combine private and public IPs)
-	allIPs := append(server.PrivateIPs, server.PublicIPs...)
-	// Sort IP addresses to ensure consistent order and avoid spurious diffs
+	networkAttachmentList, d := types.ListValue(
+		types.ObjectType{AttrTypes: networkAttachmentAttrTypes},
+		networkAttachments,
+	)
+	diags.Append(d...)
+	state.NetworkAttachment = networkAttachmentList
+
+	// Map IP addresses to list (combine private and public IPs without mutating server slices).
+	allIPs := make([]string, 0, len(server.PrivateIPs)+len(server.PublicIPs))
+	allIPs = append(allIPs, server.PrivateIPs...)
+	allIPs = append(allIPs, server.PublicIPs...)
 	sort.Strings(allIPs)
 	ipVals := make([]attr.Value, len(allIPs))
 	for i, ip := range allIPs {
@@ -381,11 +378,67 @@ func MapServerToState(ctx context.Context, serverRes *serversdk.ServerResource) 
 	diags.Append(d...)
 	state.IPAddresses = ipList
 
-	// User data and password are not returned by API for security
+	// User data and password are not returned by API for security.
 	state.UserData = types.StringNull()
 	state.Password = types.StringNull()
 
 	return state, diags
+}
+
+// BuildPlannedNetworkAttachments constructs a deterministic network_attachment state list
+// from planned attachments when NICs are not yet available during asynchronous creation
+// (wait_for_active = false) or when post-creation NIC retrieval fails.
+func BuildPlannedNetworkAttachments(ctx context.Context, planAttachments []resourcemodels.NetworkAttachmentModel) (types.List, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	attrTypes := NetworkAttachmentAttrTypes()
+
+	hasExplicitPrimary := false
+	for _, p := range planAttachments {
+		if !p.Primary.IsNull() && !p.Primary.IsUnknown() && p.Primary.ValueBool() {
+			hasExplicitPrimary = true
+			break
+		}
+	}
+
+	items := make([]attr.Value, 0, len(planAttachments))
+	for i, p := range planAttachments {
+		ipAddress := types.StringNull()
+		if !p.IPAddress.IsNull() && !p.IPAddress.IsUnknown() {
+			ipAddress = p.IPAddress
+		}
+
+		primary := types.BoolValue(false)
+		if !p.Primary.IsNull() && !p.Primary.IsUnknown() {
+			primary = p.Primary
+		} else if !hasExplicitPrimary && i == 0 {
+			primary = types.BoolValue(true)
+		}
+
+		sgList := types.ListNull(types.StringType)
+		if !p.SecurityGroupIDs.IsNull() && !p.SecurityGroupIDs.IsUnknown() {
+			sgList = p.SecurityGroupIDs
+		}
+
+		floatingIPID := types.StringNull()
+		if !p.FloatingIPID.IsNull() && !p.FloatingIPID.IsUnknown() {
+			floatingIPID = p.FloatingIPID
+		}
+
+		attObj, d := types.ObjectValue(attrTypes, map[string]attr.Value{
+			"network_id":         p.NetworkID,
+			"ip_address":         ipAddress,
+			"primary":            primary,
+			"security_group_ids": sgList,
+			"floating_ip_id":     floatingIPID,
+			"floating_ip":        types.StringNull(),
+		})
+		diags.Append(d...)
+		items = append(items, attObj)
+	}
+
+	listVal, d := types.ListValue(types.ObjectType{AttrTypes: attrTypes}, items)
+	diags.Append(d...)
+	return listVal, diags
 }
 
 // WaitForServerActive waits for the server to reach "active" using the SDK-provided waiter helper.
@@ -406,32 +459,94 @@ func WaitForServerActive(ctx context.Context, serversClient *serversdk.Client, s
 	return serversClient.Get(ctx, serverID)
 }
 
-// WaitForServerDeleted polls until server is deleted or timeout.
+// WaitForServerDeleted polls until the server returns a confirmed HTTP 404 or timeout expires.
 func WaitForServerDeleted(ctx context.Context, client interface {
 	Get(context.Context, string) (*serversdk.ServerResource, error)
 }, serverID string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	ticker := time.NewTicker(5 * time.Second)
+	return WaitForServerDeletedWithInterval(ctx, client, serverID, timeout, ServerDeletePollInterval)
+}
+
+// WaitForServerDeletedWithInterval polls until server retrieval returns a confirmed HTTP 404.
+// HTTP 200 responses (including status "DELETED") keep polling, non-transient errors fail immediately,
+// and transient errors retry until timeout expires.
+func WaitForServerDeletedWithInterval(ctx context.Context, client interface {
+	Get(context.Context, string) (*serversdk.ServerResource, error)
+}, serverID string, timeout time.Duration, pollInterval time.Duration) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if pollInterval <= 0 {
+		pollInterval = 5 * time.Second
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var lastErr error
+	timeoutErr := func() error {
+		if lastErr != nil {
+			return fmt.Errorf("timeout waiting for server %s to be deleted (last error: %w)", serverID, lastErr)
+		}
+		return fmt.Errorf("timeout waiting for server %s to be deleted", serverID)
+	}
+
+	pollOnce := func() (bool, error) {
+		serverRes, err := client.Get(waitCtx, serverID)
+		if err == nil {
+			status := ""
+			if serverRes != nil && serverRes.Server != nil {
+				status = string(serverRes.Server.Status)
+			}
+			tflog.Debug(ctx, "Server still exists during delete polling", map[string]interface{}{
+				"server_id": serverID,
+				"status":    status,
+			})
+			return false, nil
+		}
+
+		if IsNotFound(err) {
+			return true, nil
+		}
+
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
+		if !IsTransientError(err) {
+			if waitCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+				return false, timeoutErr()
+			}
+			return false, err
+		}
+
+		lastErr = err
+		tflog.Warn(ctx, "Transient error while polling server deletion; retrying", map[string]interface{}{
+			"server_id": serverID,
+			"error":     err.Error(),
+		})
+		if waitCtx.Err() != nil {
+			return false, timeoutErr()
+		}
+		return false, nil
+	}
+
+	if done, err := pollOnce(); done || err != nil {
+		return err
+	}
+
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-waitCtx.Done():
+			return timeoutErr()
 		case <-ticker.C:
-			if time.Now().After(deadline) {
-				return fmt.Errorf("timeout waiting for server to be deleted")
+			if done, err := pollOnce(); done || err != nil {
+				return err
 			}
-
-			_, err := client.Get(ctx, serverID)
-			if err != nil {
-				// 404 error means server is deleted
-				// This is the success condition
-				return nil
-			}
-
-			// Server still exists, continue waiting
-			continue
 		}
 	}
 }
@@ -632,25 +747,78 @@ func AssociateFloatingIPsForServer(
 	return diags
 }
 
-// DisassociateFloatingIPsForServer disassociates floating IPs from server NICs.
-// Uses the vpsClient.FloatingIPs().Disassociate() method which disassociates without deleting the resource.
+// DisassociateFloatingIPsForServer disassociates floating IPs owned by targetServerID.
+// For each floating IP ID, it first inspects ownership via Get and only calls Disassociate
+// when DeviceType == "server" and DeviceID == targetServerID. HTTP 404 responses on Get or
+// Disassociate are skipped without error, while non-404 errors (e.g., 401/403/5xx) are
+// returned as diagnostics.
+//
+// Concurrency note: because the upstream VPS API does not provide an atomic conditional
+// disassociate endpoint, Get followed by Disassociate is best-effort pre-check protection
+// with a narrow non-atomic TOCTOU race window if an external actor reassigns the floating IP
+// strictly between the Get and Disassociate requests.
 func DisassociateFloatingIPsForServer(
 	ctx context.Context,
-	floatingIPClient interface {
-		Disassociate(context.Context, string) error
-	},
+	floatingIPClient FloatingIPDisassociateClient,
+	targetServerID string,
 	floatingIPIDs []string,
 ) diag.Diagnostics {
 	var diags diag.Diagnostics
 
-	// Disassociate each floating IP
 	for _, floatingIPID := range floatingIPIDs {
-		tflog.Debug(ctx, "Disassociating floating IP", map[string]interface{}{
-			"floating_ip_id": floatingIPID,
+		tflog.Debug(ctx, "Inspecting floating IP ownership before disassociation", map[string]interface{}{
+			"floating_ip_id":   floatingIPID,
+			"target_server_id": targetServerID,
 		})
 
-		err := floatingIPClient.Disassociate(ctx, floatingIPID)
+		fip, err := floatingIPClient.Get(ctx, floatingIPID)
 		if err != nil {
+			if IsNotFound(err) {
+				tflog.Warn(ctx, "Floating IP already deleted; skipping disassociation", map[string]interface{}{
+					"floating_ip_id":   floatingIPID,
+					"target_server_id": targetServerID,
+				})
+				continue
+			}
+
+			diags.AddError(
+				"Failed to inspect floating IP before disassociation",
+				fmt.Sprintf("Could not retrieve floating IP %s for server %s: %s", floatingIPID, targetServerID, err.Error()),
+			)
+			continue
+		}
+
+		if fip == nil || fip.DeviceType != "server" || fip.DeviceID != targetServerID {
+			deviceType := ""
+			deviceID := ""
+			if fip != nil {
+				deviceType = fip.DeviceType
+				deviceID = fip.DeviceID
+			}
+			tflog.Warn(ctx, "Floating IP is not attached to target server; skipping disassociation", map[string]interface{}{
+				"floating_ip_id":   floatingIPID,
+				"target_server_id": targetServerID,
+				"device_type":      deviceType,
+				"device_id":        deviceID,
+			})
+			continue
+		}
+
+		tflog.Debug(ctx, "Disassociating floating IP", map[string]interface{}{
+			"floating_ip_id":   floatingIPID,
+			"target_server_id": targetServerID,
+		})
+
+		err = floatingIPClient.Disassociate(ctx, floatingIPID)
+		if err != nil {
+			if IsNotFound(err) {
+				tflog.Warn(ctx, "Floating IP disappeared during disassociation; skipping", map[string]interface{}{
+					"floating_ip_id":   floatingIPID,
+					"target_server_id": targetServerID,
+				})
+				continue
+			}
+
 			diags.AddError(
 				"Failed to disassociate floating IP",
 				fmt.Sprintf("Could not disassociate floating IP %s: %s", floatingIPID, err.Error()),
@@ -659,7 +827,8 @@ func DisassociateFloatingIPsForServer(
 		}
 
 		tflog.Info(ctx, "Successfully disassociated floating IP", map[string]interface{}{
-			"floating_ip_id": floatingIPID,
+			"floating_ip_id":   floatingIPID,
+			"target_server_id": targetServerID,
 		})
 	}
 
