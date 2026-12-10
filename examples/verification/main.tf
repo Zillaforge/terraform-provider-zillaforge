@@ -1,7 +1,7 @@
 terraform {
   required_providers {
     zillaforge = {
-      source  = "hashicorp/zillaforge"
+      source  = "zillaforge/zillaforge"
       version = "0.0.1-alpha"
     }
   }
