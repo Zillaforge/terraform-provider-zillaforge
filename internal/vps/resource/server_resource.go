@@ -818,7 +818,7 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	if strings.EqualFold(string(serverRes.Server.Status), "DELETING") {
+	if strings.EqualFold(string(serverRes.Server.Status), string(servermodels.ServerStatusDeleting)) {
 		tflog.Info(ctx, "Server is in DELETING status; retaining state", map[string]interface{}{
 			"id": state.ID.ValueString(),
 		})

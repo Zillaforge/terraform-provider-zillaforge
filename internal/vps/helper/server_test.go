@@ -8,7 +8,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -54,7 +56,7 @@ func (s *stubFloatingIPClient) Disassociate(ctx context.Context, fipID string) e
 }
 
 func TestDisassociateFloatingIPsForServer(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	tests := []struct {
 		name                 string
@@ -226,7 +228,7 @@ func TestDisassociateFloatingIPsForServer_NonAtomicInterleaving(t *testing.T) {
 	// when ownership changes concurrently AFTER Get returns srv-1 and BEFORE Disassociate runs,
 	// Get still sees srv-1 and proceeds to Disassociate (bounded by upstream VPS lacking a
 	// conditional disassociate API).
-	ctx := context.Background()
+	ctx := t.Context()
 
 	var mu sync.Mutex
 	owner := "srv-1"
@@ -309,7 +311,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 				return nil, fmt.Errorf("wrap: %w", cloudsdk.NewSDKError(http.StatusNotFound, 15000001, "not found", nil, nil))
 			},
 		}
-		if err := WaitForServerDeletedWithInterval(context.Background(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
+		if err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
 			t.Fatalf("expected nil, got %v", err)
 		}
 		if got := client.callCount(); got != 1 {
@@ -322,7 +324,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 			fn: func(_ context.Context, call int, id string) (*serversdk.ServerResource, error) {
 				switch call {
 				case 1:
-					return &serversdk.ServerResource{Server: &servermodels.Server{ID: id, Status: servermodels.ServerStatus("DELETING")}}, nil
+					return &serversdk.ServerResource{Server: &servermodels.Server{ID: id, Status: servermodels.ServerStatusDeleting}}, nil
 				case 2, 3:
 					return &serversdk.ServerResource{Server: &servermodels.Server{ID: id, Status: servermodels.ServerStatusDeleted}}, nil
 				default:
@@ -330,7 +332,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 				}
 			},
 		}
-		if err := WaitForServerDeletedWithInterval(context.Background(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
+		if err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
 			t.Fatalf("expected nil after eventual 404, got %v", err)
 		}
 		if got := client.callCount(); got != 4 {
@@ -344,7 +346,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 				return &serversdk.ServerResource{Server: &servermodels.Server{ID: id, Status: servermodels.ServerStatusDeleted}}, nil
 			},
 		}
-		err := WaitForServerDeletedWithInterval(context.Background(), client, "srv-1", 60*time.Millisecond, 15*time.Millisecond)
+		err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 60*time.Millisecond, 15*time.Millisecond)
 		if err == nil {
 			t.Fatal("expected timeout error when server only returns 200 DELETED")
 		}
@@ -353,6 +355,30 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 		}
 		if got := client.callCount(); got < 2 {
 			t.Fatalf("expected multiple polls before timeout, got %d", got)
+		}
+	})
+
+	t.Run("503 followed by HTTP 200 clears stale lastErr before timeout", func(t *testing.T) {
+		client := &stubServerGetClient{
+			fn: func(_ context.Context, call int, id string) (*serversdk.ServerResource, error) {
+				if call == 1 {
+					return nil, cloudsdk.NewSDKError(http.StatusServiceUnavailable, 0, "service unavailable", nil, nil)
+				}
+				return &serversdk.ServerResource{Server: &servermodels.Server{ID: id, Status: servermodels.ServerStatusDeleting}}, nil
+			},
+		}
+		err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 60*time.Millisecond, 10*time.Millisecond)
+		if err == nil {
+			t.Fatal("expected timeout error after 503 -> 200 -> timeout")
+		}
+		if !strings.Contains(err.Error(), "timeout waiting for server") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(err.Error(), "last error") || strings.Contains(err.Error(), "503") {
+			t.Fatalf("expected stale transient error to be cleared after HTTP 200, got: %v", err)
+		}
+		if got := client.callCount(); got < 2 {
+			t.Fatalf("expected at least 2 calls (503 then 200), got %d", got)
 		}
 	})
 
@@ -366,6 +392,10 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 		{name: "409 conflict", err: cloudsdk.NewSDKError(http.StatusConflict, 0, "conflict", nil, nil)},
 		{name: "canceled SDK error", err: cloudsdk.NewCanceledError(context.Canceled)},
 		{name: "permanent StatusCode 0 Meta nil", err: cloudsdk.NewSDKError(0, 0, "failed to marshal request body", nil, errors.New("marshal"))},
+		{name: "client category SDK error", err: cloudsdk.NewSDKError(0, 0, "failed to marshal request body", map[string]interface{}{"category": "client"}, errors.New("marshal"))},
+		{name: "non-standard HTTP status >= 600", err: cloudsdk.NewSDKError(600, 0, "non-standard status", nil, nil)},
+		{name: "non-timeout net.Error outside OpError/DNSError", err: stubNetError{msg: "non-timeout net error", timeout: false}},
+		{name: "malformed url.Error", err: &url.Error{Op: "Get", URL: "://bad-url", Err: errors.New("missing protocol scheme")}},
 	}
 
 	for _, tc := range nonTransientCases {
@@ -375,7 +405,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 					return nil, fmt.Errorf("wrap: %w", tc.err)
 				},
 			}
-			err := WaitForServerDeletedWithInterval(context.Background(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond)
+			err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond)
 			if err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
@@ -394,7 +424,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 				return nil, cloudsdk.NewSDKError(http.StatusNotFound, 15000001, "not found", nil, nil)
 			},
 		}
-		if err := WaitForServerDeletedWithInterval(context.Background(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
+		if err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
 			t.Fatalf("expected nil after 503->404 recovery, got %v", err)
 		}
 		if got := client.callCount(); got != 3 {
@@ -408,7 +438,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 				return nil, cloudsdk.NewSDKError(http.StatusServiceUnavailable, 0, "service unavailable", nil, nil)
 			},
 		}
-		err := WaitForServerDeletedWithInterval(context.Background(), client, "srv-1", 60*time.Millisecond, 15*time.Millisecond)
+		err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 60*time.Millisecond, 15*time.Millisecond)
 		if err == nil {
 			t.Fatal("expected timeout error on continuous 503")
 		}
@@ -429,7 +459,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 				return nil, cloudsdk.NewHTTPError(http.StatusNotFound, "not found")
 			},
 		}
-		if err := WaitForServerDeletedWithInterval(context.Background(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
+		if err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
 			t.Fatalf("expected nil, got %v", err)
 		}
 		if got := client.callCount(); got != 2 {
@@ -437,8 +467,88 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 		}
 	})
 
+	transientRetryCases := []struct {
+		name    string
+		err     error
+		wantSub string
+		wantIs  error
+	}{
+		{
+			name:    "net.OpError",
+			err:     &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
+			wantSub: "connection refused",
+		},
+		{
+			name:    "net.DNSError",
+			err:     &net.DNSError{Err: "temporary failure in name resolution", Name: "api.example.invalid"},
+			wantSub: "api.example.invalid",
+		},
+		{
+			name:    "SDK timeout error from retry-backoff deadline",
+			err:     cloudsdk.NewTimeoutError(context.DeadlineExceeded),
+			wantSub: "request timeout",
+			wantIs:  context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range transientRetryCases {
+		t.Run(tc.name+" retries until 404", func(t *testing.T) {
+			client := &stubServerGetClient{
+				fn: func(_ context.Context, call int, _ string) (*serversdk.ServerResource, error) {
+					if call == 1 {
+						return nil, fmt.Errorf("wrap: %w", tc.err)
+					}
+					return nil, cloudsdk.NewHTTPError(http.StatusNotFound, "not found")
+				},
+			}
+			if err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 500*time.Millisecond, 10*time.Millisecond); err != nil {
+				t.Fatalf("expected nil after recovery for %s, got %v", tc.name, err)
+			}
+			if got := client.callCount(); got != 2 {
+				t.Fatalf("callCount = %d, want 2", got)
+			}
+		})
+
+		t.Run(tc.name+" retries until timeout", func(t *testing.T) {
+			client := &stubServerGetClient{
+				fn: func(_ context.Context, _ int, _ string) (*serversdk.ServerResource, error) {
+					return nil, fmt.Errorf("wrap: %w", tc.err)
+				},
+			}
+			err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 60*time.Millisecond, 15*time.Millisecond)
+			if err == nil {
+				t.Fatalf("expected timeout error on continuous %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), "timeout waiting for server") || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("unexpected timeout error for %s: %v", tc.name, err)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Fatalf("expected timeout error for %s to wrap %v, got: %v", tc.name, tc.wantIs, err)
+			}
+			if got := client.callCount(); got < 2 {
+				t.Fatalf("expected retries on %s, got %d calls", tc.name, got)
+			}
+		})
+	}
+
+	t.Run("SDK retry-backoff deadline expiration during Get returns timeout error", func(t *testing.T) {
+		client := &stubServerGetClient{
+			fn: func(ctx context.Context, _ int, _ string) (*serversdk.ServerResource, error) {
+				<-ctx.Done()
+				return nil, cloudsdk.NewTimeoutError(ctx.Err())
+			},
+		}
+		err := WaitForServerDeletedWithInterval(t.Context(), client, "srv-1", 30*time.Millisecond, 10*time.Millisecond)
+		if err == nil {
+			t.Fatal("expected timeout error when waitCtx expires during SDK retry backoff")
+		}
+		if !strings.Contains(err.Error(), "timeout waiting for server") || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
 	t.Run("parent context canceled returns context.Canceled", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		client := &stubServerGetClient{
 			fn: func(_ context.Context, _ int, _ string) (*serversdk.ServerResource, error) {
@@ -454,7 +564,7 @@ func TestWaitForServerDeletedWithInterval(t *testing.T) {
 }
 
 func TestMapServerWithNICsToState(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("nil server returns error diagnostic", func(t *testing.T) {
 		_, diags := MapServerWithNICsToState(ctx, &serversdk.ServerResource{}, nil)
@@ -534,7 +644,7 @@ func TestMapServerWithNICsToState(t *testing.T) {
 }
 
 func TestBuildPlannedNetworkAttachments(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	sgList, d := types.ListValue(types.StringType, []attr.Value{types.StringValue("sg-2"), types.StringValue("sg-1")})
 	if d.HasError() {
@@ -581,7 +691,7 @@ func TestBuildPlannedNetworkAttachments(t *testing.T) {
 }
 
 func TestBuildServerCreateRequest_WireContract(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	sgList, d := types.ListValue(types.StringType, []attr.Value{types.StringValue("sg-1")})
 	if d.HasError() {

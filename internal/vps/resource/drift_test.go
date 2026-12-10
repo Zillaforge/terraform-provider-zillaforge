@@ -915,7 +915,7 @@ resource "zillaforge_server" "srv" {
 
 		// Transition to DELETING: refresh-only must retain server and network_attachment.
 		api.mu.Lock()
-		api.servers[srvID].Status = servermodels.ServerStatus("DELETING")
+		api.servers[srvID].Status = servermodels.ServerStatusDeleting
 		api.mu.Unlock()
 
 		tf.mustRun("apply", "-refresh-only", "-auto-approve")
@@ -923,8 +923,8 @@ resource "zillaforge_server" "srv" {
 		if attrs == nil {
 			t.Fatal("expected DELETING server to remain in state")
 		}
-		if status, _ := attrs["status"].(string); status != "DELETING" {
-			t.Fatalf("expected status DELETING, got %q", status)
+		if status, _ := attrs["status"].(string); status != string(servermodels.ServerStatusDeleting) {
+			t.Fatalf("expected status %s, got %q", servermodels.ServerStatusDeleting, status)
 		}
 		if nics, ok := attrs["network_attachment"].([]interface{}); !ok || len(nics) != 1 {
 			t.Fatalf("expected network_attachment to be preserved during DELETING, got %#v", attrs["network_attachment"])

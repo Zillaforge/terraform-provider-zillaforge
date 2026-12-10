@@ -4,7 +4,6 @@
 package validators
 
 import (
-	"context"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -147,7 +146,7 @@ func TestProtocolValidator(t *testing.T) {
 			}
 			resp := &validator.StringResponse{}
 
-			Protocol().ValidateString(context.Background(), req, resp)
+			Protocol().ValidateString(t.Context(), req, resp)
 
 			if tt.expectError {
 				if !resp.Diagnostics.HasError() {
@@ -183,7 +182,7 @@ func TestProtocolValidator_UnknownAndNull(t *testing.T) {
 	}
 	resp := &validator.StringResponse{}
 
-	Protocol().ValidateString(context.Background(), req, resp)
+	Protocol().ValidateString(t.Context(), req, resp)
 
 	if resp.Diagnostics.HasError() {
 		t.Fatal("expected no error for unknown value")
@@ -196,7 +195,7 @@ func TestProtocolValidator_UnknownAndNull(t *testing.T) {
 	}
 	resp = &validator.StringResponse{}
 
-	Protocol().ValidateString(context.Background(), req, resp)
+	Protocol().ValidateString(t.Context(), req, resp)
 
 	if resp.Diagnostics.HasError() {
 		t.Fatal("expected no error for null value")

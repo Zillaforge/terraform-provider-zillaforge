@@ -4,7 +4,6 @@
 package data_test
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,13 +32,13 @@ func skipIfNoMatchingImages(t *testing.T, repo, tag, pattern string) {
 	}
 
 	client := cloudsdk.NewClient(apiEndpoint, apiKey)
-	proj, err := client.Project(context.Background(), project)
+	proj, err := client.Project(t.Context(), project)
 	if err != nil {
 		t.Skipf("unable to initialize SDK client: %v; skipping acceptance test", err)
 	}
 
 	vrm := proj.VRM()
-	tags, err := vrm.Tags().List(context.Background(), nil)
+	tags, err := vrm.Tags().List(t.Context(), nil)
 	if err != nil {
 		t.Skipf("unable to list tags from VRM: %v; skipping acceptance test", err)
 	}

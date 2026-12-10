@@ -1,6 +1,6 @@
 module tools
 
-go 1.22.4
+go 1.26.10
 
 require (
 	github.com/hashicorp/copywrite v0.21.0

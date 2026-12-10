@@ -4,7 +4,6 @@
 package validators
 
 import (
-	"context"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -145,7 +144,7 @@ func TestCIDRValidator(t *testing.T) {
 			}
 			resp := &validator.StringResponse{}
 
-			CIDR().ValidateString(context.Background(), req, resp)
+			CIDR().ValidateString(t.Context(), req, resp)
 
 			if tt.expectError {
 				if !resp.Diagnostics.HasError() {
@@ -170,7 +169,7 @@ func TestCIDRValidator_UnknownAndNull(t *testing.T) {
 	}
 	resp := &validator.StringResponse{}
 
-	CIDR().ValidateString(context.Background(), req, resp)
+	CIDR().ValidateString(t.Context(), req, resp)
 
 	if resp.Diagnostics.HasError() {
 		t.Fatal("expected no error for unknown value")
@@ -183,7 +182,7 @@ func TestCIDRValidator_UnknownAndNull(t *testing.T) {
 	}
 	resp = &validator.StringResponse{}
 
-	CIDR().ValidateString(context.Background(), req, resp)
+	CIDR().ValidateString(t.Context(), req, resp)
 
 	if resp.Diagnostics.HasError() {
 		t.Fatal("expected no error for null value")

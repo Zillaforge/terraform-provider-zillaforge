@@ -30,9 +30,10 @@ jobs:
       - run: go mod download
       - run: go build -v .
       - name: Run linters
-        uses: golangci/golangci-lint-action@55c2c1448f86e01eaae002a5a3a9624417608d84 # v6.5.2. V7+ support golangci-lint v2 only
-        with:
-          version: v1.63.4 # golang 1.22.4 suport max version
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
+          "$(go env GOPATH)/bin/golangci-lint" --version
+          "$(go env GOPATH)/bin/golangci-lint" run
 
   generate:
     runs-on: ubuntu-latest
@@ -69,7 +70,7 @@ jobs:
           terraform_wrapper: false
       - run: go mod download
       - name: Run offline unit and Terraform loopback tests
-        run: go test -v -race -count=1 ./internal/vps/... ./internal/modifiers/... ./internal/validators/...
+        run: go test -v -race -count=1 ./internal/provider/... ./internal/vps/... ./internal/modifiers/... ./internal/validators/...
         timeout-minutes: 10
 
   # Run acceptance tests in a matrix with Terraform CLI versions

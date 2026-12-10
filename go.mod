@@ -1,9 +1,9 @@
 module github.com/Zillaforge/terraform-provider-zillaforge
 
-go 1.22.4
+go 1.26.10
 
 require (
-	github.com/Zillaforge/cloud-sdk v0.0.0-20260814095014-b194801149cb
+	github.com/Zillaforge/cloud-sdk v0.0.2
 	github.com/golang-jwt/jwt/v5 v5.0.0
 	github.com/hashicorp/terraform-plugin-framework v1.14.1
 	github.com/hashicorp/terraform-plugin-framework-validators v0.17.0

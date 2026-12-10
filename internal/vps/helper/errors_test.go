@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"testing"
 
 	cloudsdk "github.com/Zillaforge/cloud-sdk"
@@ -24,6 +25,8 @@ func (e stubNetError) Timeout() bool   { return e.timeout }
 func (e stubNetError) Temporary() bool { return true }
 
 func TestIsNotFound(t *testing.T) {
+	var typedNilSDK *cloudsdk.SDKError
+
 	tests := []struct {
 		name string
 		err  error
@@ -32,6 +35,16 @@ func TestIsNotFound(t *testing.T) {
 		{
 			name: "nil error",
 			err:  nil,
+			want: false,
+		},
+		{
+			name: "typed-nil SDKError",
+			err:  typedNilSDK,
+			want: false,
+		},
+		{
+			name: "wrapped typed-nil SDKError",
+			err:  fmt.Errorf("wrap: %w", typedNilSDK),
 			want: false,
 		},
 		{
@@ -86,12 +99,16 @@ func TestIsNotFound(t *testing.T) {
 }
 
 func TestIsConflict(t *testing.T) {
+	var typedNilSDK *cloudsdk.SDKError
+
 	tests := []struct {
 		name string
 		err  error
 		want bool
 	}{
 		{name: "nil error", err: nil, want: false},
+		{name: "typed-nil SDKError", err: typedNilSDK, want: false},
+		{name: "wrapped typed-nil SDKError", err: fmt.Errorf("wrap: %w", typedNilSDK), want: false},
 		{name: "wrapped 409", err: fmt.Errorf("delete failed: %w", cloudsdk.NewSDKError(http.StatusConflict, 0, "in use", nil, nil)), want: true},
 		{name: "400 with 409 text", err: cloudsdk.NewSDKError(http.StatusBadRequest, 0, "409 conflict", nil, nil), want: false},
 		{name: "404 not found", err: cloudsdk.NewSDKError(http.StatusNotFound, 15000001, "not found", nil, nil), want: false},
@@ -108,12 +125,16 @@ func TestIsConflict(t *testing.T) {
 }
 
 func TestIsAuthError(t *testing.T) {
+	var typedNilSDK *cloudsdk.SDKError
+
 	tests := []struct {
 		name string
 		err  error
 		want bool
 	}{
 		{name: "nil error", err: nil, want: false},
+		{name: "typed-nil SDKError", err: typedNilSDK, want: false},
+		{name: "wrapped typed-nil SDKError", err: fmt.Errorf("wrap: %w", typedNilSDK), want: false},
 		{name: "wrapped 401", err: fmt.Errorf("auth failed: %w", cloudsdk.NewSDKError(http.StatusUnauthorized, 0, "unauthorized", nil, nil)), want: true},
 		{name: "wrapped 403", err: fmt.Errorf("auth failed: %w", cloudsdk.NewSDKError(http.StatusForbidden, 0, "forbidden", nil, nil)), want: true},
 		{name: "404 not found", err: cloudsdk.NewSDKError(http.StatusNotFound, 15000001, "not found", nil, nil), want: false},
@@ -132,6 +153,7 @@ func TestIsAuthError(t *testing.T) {
 
 func TestIsTransientError(t *testing.T) {
 	var _ net.Error = stubNetError{}
+	var typedNilSDK *cloudsdk.SDKError
 
 	tests := []struct {
 		name string
@@ -139,13 +161,19 @@ func TestIsTransientError(t *testing.T) {
 		want bool
 	}{
 		{name: "nil error", err: nil, want: false},
+		{name: "typed-nil SDKError", err: typedNilSDK, want: false},
+		{name: "wrapped typed-nil SDKError", err: fmt.Errorf("wrap: %w", typedNilSDK), want: false},
 		{name: "429 too many requests", err: fmt.Errorf("wrap: %w", cloudsdk.NewSDKError(http.StatusTooManyRequests, 0, "rate limited", nil, nil)), want: true},
 		{name: "500 internal server error", err: cloudsdk.NewSDKError(http.StatusInternalServerError, 0, "internal error", nil, nil), want: true},
 		{name: "503 service unavailable", err: fmt.Errorf("wrap: %w", cloudsdk.NewSDKError(http.StatusServiceUnavailable, 0, "unavailable", nil, nil)), want: true},
+		{name: "599 upper bound 5xx server error", err: cloudsdk.NewSDKError(599, 0, "network connect timeout error", nil, nil), want: true},
+		{name: "600 non-standard status code >= 600", err: cloudsdk.NewSDKError(600, 0, "non-standard status", nil, nil), want: false},
+		{name: "650 non-standard status code >= 600", err: fmt.Errorf("wrap: %w", cloudsdk.NewSDKError(650, 0, "non-standard status", nil, nil)), want: false},
 		{name: "SDK network error", err: fmt.Errorf("wrap: %w", cloudsdk.NewNetworkError("connection reset", errors.New("eof"))), want: true},
 		{name: "SDK timeout error", err: fmt.Errorf("wrap: %w", cloudsdk.NewTimeoutError(context.DeadlineExceeded)), want: true},
 		{name: "SDK canceled error", err: fmt.Errorf("wrap: %w", cloudsdk.NewCanceledError(context.Canceled)), want: false},
 		{name: "SDK canceled error without context.Canceled cause", err: cloudsdk.NewCanceledError(errors.New("canceled")), want: false},
+		{name: "SDK StatusCode 0 with client category", err: cloudsdk.NewSDKError(0, 0, "failed to marshal request body", map[string]interface{}{"category": "client"}, errors.New("json error")), want: false},
 		{name: "SDK StatusCode 0 with Meta nil (marshal/request error)", err: cloudsdk.NewSDKError(0, 0, "failed to marshal request body", nil, errors.New("json error")), want: false},
 		{name: "SDK StatusCode 0 with Meta nil and non-timeout net.Error", err: cloudsdk.NewSDKError(0, 0, "failed to create request", nil, stubNetError{msg: "invalid url", timeout: false}), want: false},
 		{name: "SDK StatusCode 0 with Meta nil and DeadlineExceeded cause", err: cloudsdk.NewSDKError(0, 0, "deadline hit", nil, context.DeadlineExceeded), want: true},
@@ -159,7 +187,13 @@ func TestIsTransientError(t *testing.T) {
 		{name: "409 conflict", err: cloudsdk.NewSDKError(http.StatusConflict, 0, "conflict", nil, nil), want: false},
 		{name: "context.Canceled", err: context.Canceled, want: false},
 		{name: "context.DeadlineExceeded", err: context.DeadlineExceeded, want: true},
-		{name: "plain net.Error", err: stubNetError{msg: "i/o timeout", timeout: true}, want: true},
+		{name: "plain timeout net.Error", err: stubNetError{msg: "i/o timeout", timeout: true}, want: true},
+		{name: "plain non-timeout net.Error outside OpError/DNSError", err: stubNetError{msg: "non-timeout net error", timeout: false}, want: false},
+		{name: "malformed url.Error (non-timeout net.Error)", err: &url.Error{Op: "Get", URL: "://bad-url", Err: errors.New("missing protocol scheme")}, want: false},
+		{name: "transient net.OpError", err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, want: true},
+		{name: "wrapped url.Error with net.OpError", err: &url.Error{Op: "Get", URL: "https://api.example.invalid", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}, want: true},
+		{name: "transient net.DNSError", err: &net.DNSError{Err: "no such host", Name: "api.example.invalid"}, want: true},
+		{name: "wrapped url.Error with net.DNSError", err: &url.Error{Op: "Get", URL: "https://api.example.invalid", Err: &net.DNSError{Err: "temporary failure in name resolution", Name: "api.example.invalid"}}, want: true},
 		{name: "plain non-transient error", err: errors.New("unexpected failure"), want: false},
 	}
 

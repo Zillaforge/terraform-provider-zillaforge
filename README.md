@@ -17,7 +17,38 @@ Once you've written your provider, you'll want to [publish it on the Terraform R
 ## Requirements
 
 - [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.0
-- [Go](https://golang.org/doc/install) >= 1.24
+- [Go](https://golang.org/doc/install) >= 1.26.10
+
+### Devcontainer Upgrade Note
+
+`.devcontainer/devcontainer.json` mounts the persistent Docker volume `vscocde-golang-devcontainer` at `/go`, which can mask updated binaries in `/go/bin` from a rebuilt devcontainer image. After upgrading to Go `1.26.10`, existing devcontainer users should either stop and remove any existing devcontainer referencing that volume before removing the volume and rebuilding the container:
+
+```shell
+docker ps -a --filter volume=vscocde-golang-devcontainer
+docker rm -f <container-id>
+docker volume rm vscocde-golang-devcontainer
+```
+
+or reinstall the pinned Go `1.26`-compatible tools into `/go` from inside the container:
+
+```shell
+go install github.com/go-delve/delve/cmd/dlv@v1.27.2
+go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+go install golang.org/x/tools/gopls@v0.23.0
+go install golang.org/x/tools/cmd/goimports@v0.54.0
+go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
+```
+
+Verify the active Go toolchain and installed tool versions:
+
+```shell
+go version
+golangci-lint --version
+dlv version
+staticcheck -version
+gopls version
+go version -m "$(command -v goimports)" | head -n 3
+```
 
 ## Building The Provider
 

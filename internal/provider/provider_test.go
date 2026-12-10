@@ -43,7 +43,7 @@ func generateTestJWT(t *testing.T, secret string) string {
 
 func TestZillaforgeProvider_Metadata(t *testing.T) {
 	// This test verifies the provider TypeName will be "zillaforge" after renaming.
-	ctx := context.Background()
+	ctx := t.Context()
 	provider := New("test")()
 
 	req := frameworkProvider.MetadataRequest{}
@@ -60,7 +60,7 @@ func TestZillaforgeProvider_Configure_InitializesSDK(t *testing.T) {
 	// This test verifies Configure() successfully sets up SDK client when
 	// SDK initialization succeeds. We inject a test double via
 	// `newClientWrapper` to avoid making network calls.
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	validJWT := generateTestJWT(t, "")
@@ -93,7 +93,7 @@ func TestZillaforgeProvider_Configure_InitializesSDK(t *testing.T) {
 func TestZillaforgeProvider_Configure_InvalidCredentials(t *testing.T) {
 	// This test verifies Configure() surfaces SDK initialization errors
 	// as diagnostics when the SDK fails to initialize (e.g., invalid creds).
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	validJWT := generateTestJWT(t, "")
@@ -143,7 +143,7 @@ func (t *testClient) Project(ctx context.Context, projectIDOrCode string) (inter
 
 // T039: Test both project identifiers provided (should fail).
 func TestZillaforgeProvider_Schema_BothProjectIdentifiers(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	validJWT := generateTestJWT(t, "")
@@ -175,7 +175,7 @@ func TestZillaforgeProvider_Schema_BothProjectIdentifiers(t *testing.T) {
 
 // T040: Test neither project identifier provided (should fail).
 func TestZillaforgeProvider_Schema_NeitherProjectIdentifier(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	validJWT := generateTestJWT(t, "")
@@ -208,7 +208,7 @@ func TestZillaforgeProvider_Schema_NeitherProjectIdentifier(t *testing.T) {
 
 // T041: Test valid configuration with project_id (should succeed).
 func TestZillaforgeProvider_Schema_ValidWithProjectID(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	validJWT := generateTestJWT(t, "")
@@ -237,7 +237,7 @@ func TestZillaforgeProvider_Schema_ValidWithProjectID(t *testing.T) {
 
 // T042: Test valid configuration with project_sys_code (should succeed).
 func TestZillaforgeProvider_Schema_ValidWithProjectSysCode(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	validJWT := generateTestJWT(t, "")
@@ -276,7 +276,7 @@ func TestZillaforgeProvider_Schema_ValidWithProjectSysCode(t *testing.T) {
 
 // T043: Test invalid JWT format (should fail).
 func TestZillaforgeProvider_Schema_InvalidJWTFormat(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	// Invalid JWT - not in header.payload.signature format
@@ -311,7 +311,7 @@ func TestZillaforgeProvider_MultiInstance_Aliases(t *testing.T) {
 	// This test verifies that multiple provider instances can coexist
 	// Each instance should have independent SDK clients
 
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Create first provider instance
 	prov1 := New("test")()
@@ -430,7 +430,7 @@ func TestResolveEndpoints(t *testing.T) {
 }
 
 func TestZillaforgeProvider_Configure_UsesRegionEndpoints(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	t.Setenv("ZILLAFORGE_API_KEY", generateTestJWT(t, ""))
@@ -463,7 +463,7 @@ func TestZillaforgeProvider_Configure_UsesRegionEndpoints(t *testing.T) {
 }
 
 func TestZillaforgeProvider_Configure_EnvironmentEndpointsOverrideRegion(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	prov := New("test")()
 
 	t.Setenv("ZILLAFORGE_API_KEY", generateTestJWT(t, ""))

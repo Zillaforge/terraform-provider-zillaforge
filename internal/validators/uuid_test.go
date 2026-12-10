@@ -4,7 +4,6 @@
 package validators_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/validators"
@@ -83,7 +82,7 @@ func TestUUIDValidator(t *testing.T) {
 			}
 			resp := &validator.StringResponse{}
 
-			validators.UUIDValidator().ValidateString(context.Background(), req, resp)
+			validators.UUIDValidator().ValidateString(t.Context(), req, resp)
 
 			if tt.expectError && !resp.Diagnostics.HasError() {
 				t.Errorf("expected error but got none")

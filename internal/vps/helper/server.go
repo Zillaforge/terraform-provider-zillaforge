@@ -493,6 +493,7 @@ func WaitForServerDeletedWithInterval(ctx context.Context, client interface {
 	pollOnce := func() (bool, error) {
 		serverRes, err := client.Get(waitCtx, serverID)
 		if err == nil {
+			lastErr = nil
 			status := ""
 			if serverRes != nil && serverRes.Server != nil {
 				status = string(serverRes.Server.Status)

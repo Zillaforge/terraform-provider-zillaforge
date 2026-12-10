@@ -4,7 +4,6 @@
 package modifiers
 
 import (
-	"context"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -20,7 +19,7 @@ func TestIgnoreChangeAttributePlanModifierString_ReplacesPlanWithState(t *testin
 	}
 
 	resp := &planmodifier.StringResponse{}
-	mod.PlanModifyString(context.Background(), req, resp)
+	mod.PlanModifyString(t.Context(), req, resp)
 
 	if !resp.PlanValue.Equal(req.StateValue) {
 		t.Fatalf("expected plan value to be replaced with state value")
@@ -36,7 +35,7 @@ func TestIgnoreChangeAttributePlanModifierString_AllowsCreate(t *testing.T) {
 	}
 
 	resp := &planmodifier.StringResponse{}
-	mod.PlanModifyString(context.Background(), req, resp)
+	mod.PlanModifyString(t.Context(), req, resp)
 
 	// PlanModifyString should not set the plan value to some other value (like a previous state 'old') during create
 	if resp.PlanValue.Equal(types.StringValue("old")) {
@@ -53,7 +52,7 @@ func TestIgnoreChangeAttributePlanModifierBool_ReplacesPlanWithState(t *testing.
 	}
 
 	resp := &planmodifier.BoolResponse{}
-	mod.PlanModifyBool(context.Background(), req, resp)
+	mod.PlanModifyBool(t.Context(), req, resp)
 
 	if !resp.PlanValue.Equal(req.StateValue) {
 		t.Fatalf("expected bool plan value to be replaced with state value")
@@ -69,7 +68,7 @@ func TestIgnoreChangeAttributePlanModifierBool_AllowsCreate(t *testing.T) {
 	}
 
 	resp := &planmodifier.BoolResponse{}
-	mod.PlanModifyBool(context.Background(), req, resp)
+	mod.PlanModifyBool(t.Context(), req, resp)
 
 	if resp.PlanValue.Equal(types.BoolValue(true)) {
 		t.Fatalf("expected plan value not to be replaced during create")

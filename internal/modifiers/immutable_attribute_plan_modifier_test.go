@@ -4,7 +4,6 @@
 package modifiers
 
 import (
-	"context"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -23,7 +22,7 @@ func TestImmutableAttributePlanModifier_DifferentValues_ProducesError(t *testing
 	}
 	resp := &planmodifier.StringResponse{}
 
-	mod.PlanModifyString(context.Background(), req, resp)
+	mod.PlanModifyString(t.Context(), req, resp)
 
 	if !resp.Diagnostics.HasError() {
 		t.Fatalf("expected diagnostic error when changing immutable attribute, got none: %#v", resp.Diagnostics)
@@ -41,7 +40,7 @@ func TestImmutableAttributePlanModifier_SameValues_NoError(t *testing.T) {
 	}
 	resp := &planmodifier.StringResponse{}
 
-	mod.PlanModifyString(context.Background(), req, resp)
+	mod.PlanModifyString(t.Context(), req, resp)
 
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("expected no diagnostic error when attribute unchanged, got: %#v", resp.Diagnostics)
@@ -59,7 +58,7 @@ func TestImmutableAttributePlanModifier_StateNull_AllowsChange(t *testing.T) {
 	}
 	resp := &planmodifier.StringResponse{}
 
-	mod.PlanModifyString(context.Background(), req, resp)
+	mod.PlanModifyString(t.Context(), req, resp)
 
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("expected no diagnostic error when state is null (create), got: %#v", resp.Diagnostics)
@@ -77,7 +76,7 @@ func TestImmutableAttributePlanModifier_PlanUnknown_Allows(t *testing.T) {
 	}
 	resp := &planmodifier.StringResponse{}
 
-	mod.PlanModifyString(context.Background(), req, resp)
+	mod.PlanModifyString(t.Context(), req, resp)
 
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("expected no diagnostic error when plan is unknown, got: %#v", resp.Diagnostics)

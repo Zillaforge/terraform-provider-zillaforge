@@ -5,7 +5,7 @@
 ################## Build Stage ################
 ###############################################
 ARG BASH_VERSION=5
-FROM golang:1.22.4-alpine AS builder
+FROM golang:1.26.10-alpine AS builder
 
 WORKDIR /src
 

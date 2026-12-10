@@ -1,7 +1,7 @@
 # Copyright (c) HashiCorp, Inc.
 # SPDX-License-Identifier: MPL-2.0
 
-ARG GO_VER=1.24.3
+ARG GO_VER=1.26.10
 ARG INSTALL_TERRAFORM=true
 ARG TERRAFORM_VER=1.14.0
 
@@ -19,11 +19,11 @@ RUN go install github.com/ramya-rao-a/go-outline@v0.0.0-20210608161538-9736a4bde
     go install github.com/fatih/gomodifytags@v1.17.0                                   && \
     go install github.com/josharian/impl@v1.4.0                                        && \
     go install github.com/haya14busa/goplay/cmd/goplay@v1.0.0                          && \
-    go install github.com/go-delve/delve/cmd/dlv@v1.25.2                               && \
-    go install honnef.co/go/tools/cmd/staticcheck@v0.4.7                               && \
-    go install golang.org/x/tools/gopls@v0.15.3                                        && \
-    go install golang.org/x/tools/cmd/goimports@v0.30.0                                && \
-    go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.63.4
+    go install github.com/go-delve/delve/cmd/dlv@v1.27.2                               && \
+    go install honnef.co/go/tools/cmd/staticcheck@v0.8.2                               && \
+    go install golang.org/x/tools/gopls@v0.23.0                                        && \
+    go install golang.org/x/tools/cmd/goimports@v0.54.0                                && \
+    go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
 
 
 RUN  sed -i 's|https://dl-cdn.alpinelinux.org/alpine|https://alpine.cs.nycu.edu.tw|g' /etc/apk/repositories 
