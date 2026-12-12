@@ -14,7 +14,9 @@ import (
 	"sort"
 
 	cloudsdk "github.com/Zillaforge/cloud-sdk"
+	floatingipmodels "github.com/Zillaforge/cloud-sdk/models/vps/floatingips"
 	servermodels "github.com/Zillaforge/cloud-sdk/models/vps/servers"
+	serversdk "github.com/Zillaforge/cloud-sdk/modules/vps/servers"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/helper"
 	resourcemodels "github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/model"
 
@@ -48,9 +50,23 @@ var (
 	_ resource.Resource                   = &ServerResource{}
 	_ resource.ResourceWithImportState    = &ServerResource{}
 	_ resource.ResourceWithValidateConfig = &ServerResource{}
+	_ resource.ResourceWithModifyPlan     = &ServerResource{}
 )
 
-const defaultSecurityGroupIDsPrivateKey = "default_security_group_ids"
+const (
+	defaultSecurityGroupIDsPrivateKey = "default_security_group_ids"
+	pendingInlineFIPIDsPrivateKey     = "pending_inline_fip_ids"
+	legacyPendingInlineFIPWildcardKey = "*"
+)
+
+// postWaitServerProbeTimeout bounds the best-effort post-wait Servers().Get probe
+// executed on the live parent RPC context when WaitForServerActive fails.
+// Tests may override this value.
+var postWaitServerProbeTimeout = 15 * time.Second
+
+// fipDisassociatePropagateDelay is the brief pause after floating IP disassociation
+// during Update before refreshing server state.
+var fipDisassociatePropagateDelay = 3 * time.Second
 
 type defaultSGState struct {
 	IDs     []string `json:"ids,omitempty"`
@@ -63,6 +79,20 @@ type privateStateGetter interface {
 
 type privateStateSetter interface {
 	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
+}
+
+type stateSetter interface {
+	Set(ctx context.Context, val any) diag.Diagnostics
+}
+
+func isValidServerResponse(res *serversdk.ServerResource, expectedID string) bool {
+	if res == nil || res.Server == nil || res.Server.ID == "" {
+		return false
+	}
+	if expectedID != "" && res.Server.ID != expectedID {
+		return false
+	}
+	return true
 }
 
 func loadDefaultSecurityGroupIDs(ctx context.Context, getter privateStateGetter) (map[string]defaultSGState, diag.Diagnostics) {
@@ -97,6 +127,377 @@ func saveDefaultSecurityGroupIDs(ctx context.Context, setter privateStateSetter,
 		return diags
 	}
 	return setter.SetKey(ctx, defaultSecurityGroupIDsPrivateKey, raw)
+}
+
+func dedupeSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, item := range in {
+		if item == "" {
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizePendingInlineFIPs(in map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(in))
+	for networkID, fipIDs := range in {
+		if networkID == "" {
+			continue
+		}
+		deduped := dedupeSortedStrings(fipIDs)
+		if len(deduped) > 0 {
+			out[networkID] = deduped
+		}
+	}
+	return out
+}
+
+func loadPendingInlineFIPIDs(ctx context.Context, getter privateStateGetter) (map[string][]string, diag.Diagnostics) {
+	result := make(map[string][]string)
+	if getter == nil {
+		return result, nil
+	}
+	raw, diags := getter.GetKey(ctx, pendingInlineFIPIDsPrivateKey)
+	if diags.HasError() || len(raw) == 0 {
+		return result, diags
+	}
+
+	var byNetwork map[string][]string
+	if err := json.Unmarshal(raw, &byNetwork); err == nil {
+		return normalizePendingInlineFIPs(byNetwork), diags
+	}
+
+	var flat []string
+	if err := json.Unmarshal(raw, &flat); err == nil {
+		deduped := dedupeSortedStrings(flat)
+		if len(deduped) > 0 {
+			result[legacyPendingInlineFIPWildcardKey] = deduped
+		}
+		return result, diags
+	}
+
+	tflog.Warn(ctx, "Failed to decode private pending inline floating IP state; ignoring", map[string]interface{}{
+		"raw_len": len(raw),
+	})
+	return result, diags
+}
+
+func savePendingInlineFIPIDs(ctx context.Context, setter privateStateSetter, pending map[string][]string) diag.Diagnostics {
+	if setter == nil {
+		return nil
+	}
+	normalized := normalizePendingInlineFIPs(pending)
+	if len(normalized) == 0 {
+		return setter.SetKey(ctx, pendingInlineFIPIDsPrivateKey, nil)
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		var diags diag.Diagnostics
+		diags.AddError("State Error", fmt.Sprintf("Unable to serialize pending inline floating IP state: %s", err))
+		return diags
+	}
+	return setter.SetKey(ctx, pendingInlineFIPIDsPrivateKey, raw)
+}
+
+func extractPlannedInlineFIPs(attachments []resourcemodels.NetworkAttachmentModel) map[string][]string {
+	raw := make(map[string][]string)
+	for _, att := range attachments {
+		if att.NetworkID.IsNull() || att.NetworkID.IsUnknown() {
+			continue
+		}
+		if att.FloatingIPID.IsNull() || att.FloatingIPID.IsUnknown() {
+			continue
+		}
+		networkID := att.NetworkID.ValueString()
+		fipID := att.FloatingIPID.ValueString()
+		if networkID == "" || fipID == "" {
+			continue
+		}
+		raw[networkID] = append(raw[networkID], fipID)
+	}
+	return normalizePendingInlineFIPs(raw)
+}
+
+func extractStateInlineFIPs(ctx context.Context, list types.List) (map[string][]string, diag.Diagnostics) {
+	if list.IsNull() || list.IsUnknown() {
+		return make(map[string][]string), nil
+	}
+	var attachments []resourcemodels.NetworkAttachmentModel
+	diags := list.ElementsAs(ctx, &attachments, false)
+	if diags.HasError() {
+		return make(map[string][]string), diags
+	}
+	return extractPlannedInlineFIPs(attachments), diags
+}
+
+func mergePendingInlineFIPs(base, additions map[string][]string) (map[string][]string, bool) {
+	merged := normalizePendingInlineFIPs(base)
+	changed := false
+	for networkID, fipIDs := range additions {
+		if networkID == "" {
+			continue
+		}
+		existing := merged[networkID]
+		combined := dedupeSortedStrings(append(append([]string(nil), existing...), fipIDs...))
+		if len(combined) == 0 {
+			continue
+		}
+		if !equalStringSlices(existing, combined) {
+			merged[networkID] = combined
+			changed = true
+		}
+	}
+	return merged, changed
+}
+
+func flattenPendingInlineFIPIDs(pending map[string][]string) []string {
+	var all []string
+	for _, fipIDs := range pending {
+		all = append(all, fipIDs...)
+	}
+	return dedupeSortedStrings(all)
+}
+
+func removePendingInlineFIPIDs(pending map[string][]string, removeIDs []string) map[string][]string {
+	if len(removeIDs) == 0 {
+		return normalizePendingInlineFIPs(pending)
+	}
+	removeSet := make(map[string]struct{}, len(removeIDs))
+	for _, id := range removeIDs {
+		if id != "" {
+			removeSet[id] = struct{}{}
+		}
+	}
+	out := make(map[string][]string, len(pending))
+	for networkID, fipIDs := range pending {
+		var kept []string
+		for _, id := range fipIDs {
+			if _, drop := removeSet[id]; !drop {
+				kept = append(kept, id)
+			}
+		}
+		deduped := dedupeSortedStrings(kept)
+		if len(deduped) > 0 {
+			out[networkID] = deduped
+		}
+	}
+	return out
+}
+
+func removePendingInlineFIPFromNetwork(pending map[string][]string, networkID, fipID string) map[string][]string {
+	out := normalizePendingInlineFIPs(pending)
+	existing, ok := out[networkID]
+	if !ok || fipID == "" {
+		return out
+	}
+	var kept []string
+	for _, id := range existing {
+		if id != fipID {
+			kept = append(kept, id)
+		}
+	}
+	deduped := dedupeSortedStrings(kept)
+	if len(deduped) > 0 {
+		out[networkID] = deduped
+	} else {
+		delete(out, networkID)
+	}
+	return out
+}
+
+func isValidFloatingIPResponse(fip *floatingipmodels.FloatingIP, expectedID string) bool {
+	if fip == nil || fip.ID == "" {
+		return false
+	}
+	if expectedID != "" && fip.ID != expectedID {
+		return false
+	}
+	return true
+}
+
+// isFIPConfirmedOnNIC evaluates server ownership and intended-NIC confirmation in strict
+// precedence order:
+//  1. Conflicting or different-NIC observed evidence (highest precedence -> conflicted=true).
+//  2. Authoritative intended-NIC confirmation via targetNIC.FloatingIP or non-empty fip.PortID (confirmed=true).
+//  3. Ambiguous or unowned (confirmed=false, conflicted=false).
+func isFIPConfirmedOnNIC(
+	fip *floatingipmodels.FloatingIP,
+	expectedFIPID string,
+	serverID string,
+	targetNetworkID string,
+	targetNIC *servermodels.ServerNIC,
+	allNICs []*servermodels.ServerNIC,
+) (confirmed bool, conflicted bool, otherNICNetworkID string) {
+	if !isValidFloatingIPResponse(fip, expectedFIPID) {
+		return false, false, ""
+	}
+	if fip.DeviceType != "server" || fip.DeviceID != serverID {
+		return false, false, ""
+	}
+
+	// Precedence 1: conflicting or different-NIC observed evidence.
+	portConflict := fip.PortID != "" && (targetNIC == nil || fip.PortID != targetNIC.ID)
+	for _, otherNIC := range allNICs {
+		if otherNIC.NetworkID != targetNetworkID && otherNIC.FloatingIP != nil && otherNIC.FloatingIP.ID == expectedFIPID {
+			otherNICNetworkID = otherNIC.NetworkID
+			break
+		}
+	}
+	if portConflict || otherNICNetworkID != "" {
+		return false, true, otherNICNetworkID
+	}
+
+	// Precedence 2: authoritatively confirmed on intended NIC.
+	nicConfirmed := targetNIC != nil && targetNIC.FloatingIP != nil && targetNIC.FloatingIP.ID == expectedFIPID
+	portConfirmed := fip.PortID != "" && targetNIC != nil && fip.PortID == targetNIC.ID
+	if nicConfirmed || portConfirmed {
+		return true, false, ""
+	}
+
+	// Precedence 3: ambiguous under delayed visibility.
+	return false, false, ""
+}
+
+// verifyEmptyPortSourceNIC returns a fresh NIC-list verifier used when FloatingIPs().Get
+// immediately preceding Disassociate omits PortID. It confirms the floating IP is
+// unambiguously attached ONLY to expectedPort, rejecting conflicting or ambiguous NIC states.
+func verifyEmptyPortSourceNIC(serverRes *serversdk.ServerResource) func(ctx context.Context, floatingIPID, expectedPort string) (bool, error) {
+	return func(ctx context.Context, floatingIPID, expectedPort string) (bool, error) {
+		freshNICs, err := serverRes.NICs().List(ctx)
+		if err != nil {
+			return false, err
+		}
+		matchedExpected := false
+		for _, nic := range freshNICs {
+			if nic.FloatingIP == nil || nic.FloatingIP.ID != floatingIPID {
+				continue
+			}
+			if nic.ID == expectedPort {
+				matchedExpected = true
+			} else {
+				// Conflicting or moved observation on a different NIC.
+				return false, nil
+			}
+		}
+		return matchedExpected, nil
+	}
+}
+
+func hasHiddenPendingFIPDivergence(pendingFIPs map[string][]string, planAttachments []resourcemodels.NetworkAttachmentModel) bool {
+	if len(pendingFIPs) == 0 {
+		return false
+	}
+	planFIPsByNetwork := make(map[string]string, len(planAttachments))
+	planUnknownFIPNetwork := make(map[string]bool)
+	anyPlanFIPUnknown := false
+	for _, att := range planAttachments {
+		nid := att.NetworkID.ValueString()
+		if att.FloatingIPID.IsUnknown() {
+			planUnknownFIPNetwork[nid] = true
+			anyPlanFIPUnknown = true
+			continue
+		}
+		if !att.FloatingIPID.IsNull() && att.FloatingIPID.ValueString() != "" {
+			planFIPsByNetwork[nid] = att.FloatingIPID.ValueString()
+		}
+	}
+
+	plannedFIPSet := make(map[string]struct{}, len(planFIPsByNetwork))
+	for _, fipID := range planFIPsByNetwork {
+		plannedFIPSet[fipID] = struct{}{}
+	}
+
+	for networkID, fipIDs := range pendingFIPs {
+		if networkID == legacyPendingInlineFIPWildcardKey {
+			if anyPlanFIPUnknown {
+				continue
+			}
+			for _, candFIP := range fipIDs {
+				if _, ok := plannedFIPSet[candFIP]; !ok {
+					return true
+				}
+			}
+			continue
+		}
+		if planUnknownFIPNetwork[networkID] {
+			continue
+		}
+		planFIP := planFIPsByNetwork[networkID]
+		for _, candFIP := range fipIDs {
+			if candFIP != planFIP {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func persistPartialCreatedServerState(
+	ctx context.Context,
+	serverToPersist *serversdk.ServerResource,
+	plan resourcemodels.ServerResourceModel,
+	planNetworkAttachments []resourcemodels.NetworkAttachmentModel,
+	observedNICs []*servermodels.ServerNIC,
+	stateOut stateSetter,
+	privOut privateStateSetter,
+) diag.Diagnostics {
+	var persistDiags diag.Diagnostics
+	if !isValidServerResponse(serverToPersist, "") {
+		persistDiags.AddError(
+			"State Persistence Error",
+			"Cannot persist partial server state because the server response is nil or missing an ID.",
+		)
+		return persistDiags
+	}
+
+	state, mapDiags := helper.MapServerWithNICsToState(ctx, serverToPersist, observedNICs)
+	persistDiags.Append(mapDiags...)
+	mappingFailed := mapDiags.HasError()
+
+	if observedNICs == nil {
+		plannedList, planListDiags := helper.BuildPlannedNetworkAttachments(ctx, planNetworkAttachments)
+		persistDiags.Append(planListDiags...)
+		if planListDiags.HasError() {
+			mappingFailed = true
+		} else {
+			state.NetworkAttachment = plannedList
+		}
+	}
+
+	defaultSGs := make(map[string]defaultSGState)
+	for _, p := range planNetworkAttachments {
+		if isExplicitlyEmptyList(ctx, p.SecurityGroupIDs) {
+			defaultSGs[p.NetworkID.ValueString()] = defaultSGState{Pending: true}
+		}
+	}
+	persistDiags.Append(saveDefaultSecurityGroupIDs(ctx, privOut, defaultSGs)...)
+	persistDiags.Append(savePendingInlineFIPIDs(ctx, privOut, extractPlannedInlineFIPs(planNetworkAttachments))...)
+
+	if !mappingFailed && stateOut != nil {
+		state.UserData = plan.UserData
+		state.Password = plan.Password
+		state.Keypair = plan.Keypair
+		state.WaitForActive = plan.WaitForActive
+		state.WaitForDeleted = plan.WaitForDeleted
+		state.Timeouts = plan.Timeouts
+		persistDiags.Append(stateOut.Set(ctx, &state)...)
+	}
+
+	return persistDiags
 }
 
 func isExplicitlyEmptyList(ctx context.Context, list types.List) bool {
@@ -422,6 +823,47 @@ func (r *ServerResource) ValidateConfig(ctx context.Context, req resource.Valida
 	}
 }
 
+func (r *ServerResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	// Only applies to in-place updates (neither Create nor Destroy).
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var plan resourcemodels.ServerResourceModel
+	var state resourcemodels.ServerResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Never convert a no-op plan into an update: only mark ip_addresses unknown when
+	// an in-place Update is already scheduled by a supported mutable attribute change
+	// AND hidden pending_inline_fip_ids reconciliation will change server public IPs.
+	hasMutableChange := !plan.Name.Equal(state.Name) ||
+		!plan.Description.Equal(state.Description) ||
+		!plan.NetworkAttachment.Equal(state.NetworkAttachment)
+	if !hasMutableChange {
+		return
+	}
+
+	pendingFIPs, privDiags := loadPendingInlineFIPIDs(ctx, req.Private)
+	resp.Diagnostics.Append(privDiags...)
+	if resp.Diagnostics.HasError() || len(pendingFIPs) == 0 {
+		return
+	}
+
+	var planAttachments []resourcemodels.NetworkAttachmentModel
+	resp.Diagnostics.Append(plan.NetworkAttachment.ElementsAs(ctx, &planAttachments, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if hasHiddenPendingFIPDivergence(pendingFIPs, planAttachments) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ip_addresses"), types.ListUnknown(types.StringType))...)
+	}
+}
+
 func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan resourcemodels.ServerResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -480,86 +922,160 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 		)
 		return
 	}
+	if !isValidServerResponse(serverRes, "") {
+		resp.Diagnostics.AddError(
+			"Create Error",
+			"Unable to create server: API returned an empty or invalid server response without a server ID.",
+		)
+		return
+	}
+
+	createdServerRes := serverRes
+	createdServerID := createdServerRes.Server.ID
 
 	tflog.Info(ctx, "Server created", map[string]interface{}{
-		"id":     serverRes.Server.ID,
-		"status": serverRes.Server.Status,
+		"id":     createdServerID,
+		"status": createdServerRes.Server.Status,
 	})
 
 	if waitForActive {
 		// Get timeout from config (default 10m)
 		timeout := 10 * time.Minute
 		var timeoutsModel resourcemodels.TimeoutsModel
-		if !plan.Timeouts.IsNull() {
+		if !plan.Timeouts.IsNull() && !plan.Timeouts.IsUnknown() {
 			resp.Diagnostics.Append(plan.Timeouts.As(ctx, &timeoutsModel, basetypes.ObjectAsOptions{})...)
-			if !resp.Diagnostics.HasError() && !timeoutsModel.Create.IsNull() {
-				if d, err := time.ParseDuration(timeoutsModel.Create.ValueString()); err == nil {
+			if !resp.Diagnostics.HasError() && !timeoutsModel.Create.IsNull() && !timeoutsModel.Create.IsUnknown() {
+				if d, parseErr := time.ParseDuration(timeoutsModel.Create.ValueString()); parseErr == nil {
 					timeout = d
 				}
 			}
 		}
 
 		tflog.Debug(ctx, "Waiting for server to become active", map[string]interface{}{
+			"id":      createdServerID,
 			"timeout": timeout.String(),
 		})
 
-		serverRes, err = helper.WaitForServerActive(ctx, vpsClient.Servers(), serverRes.Server.ID, timeout)
-		if err != nil {
+		waitedRes, waitErr := helper.WaitForServerActive(ctx, vpsClient.Servers(), createdServerID, timeout)
+		if waitErr != nil || !isValidServerResponse(waitedRes, createdServerID) || !strings.EqualFold(string(waitedRes.Server.Status), string(servermodels.ServerStatusActive)) {
+			waitErrMsg := ""
+			if waitErr != nil {
+				waitErrMsg = waitErr.Error()
+			} else if !isValidServerResponse(waitedRes, createdServerID) {
+				waitErrMsg = fmt.Sprintf("API returned an empty or mismatched server response while waiting for server %s", createdServerID)
+			} else {
+				waitErrMsg = fmt.Sprintf("server %s returned status %s instead of ACTIVE", createdServerID, waitedRes.Server.Status)
+			}
+
+			// Bounded best-effort post-wait probe derived from the live parent RPC context.
+			probeCtx, probeCancel := context.WithTimeout(ctx, postWaitServerProbeTimeout)
+			latestRes, getErr := vpsClient.Servers().Get(probeCtx, createdServerID)
+			probeCancel()
+
+			var persistDiags diag.Diagnostics
+			if getErr != nil && helper.IsNotFound(getErr) {
+				tflog.Warn(ctx, "Server not found during post-wait probe; omitting partial state persistence", map[string]interface{}{
+					"id": createdServerID,
+				})
+			} else {
+				serverToPersist := createdServerRes
+				if getErr == nil && isValidServerResponse(latestRes, createdServerID) {
+					serverToPersist = latestRes
+				} else if getErr != nil {
+					tflog.Warn(ctx, "Post-wait probe failed; falling back to initial create response for state persistence", map[string]interface{}{
+						"id":    createdServerID,
+						"error": getErr.Error(),
+					})
+				} else {
+					tflog.Warn(ctx, "Post-wait probe returned empty or mismatched server payload; falling back to initial create response", map[string]interface{}{
+						"id": createdServerID,
+					})
+				}
+				persistDiags = persistPartialCreatedServerState(
+					ctx,
+					serverToPersist,
+					plan,
+					planNetworkAttachments,
+					nil,
+					&resp.State,
+					resp.Private,
+				)
+			}
+
 			resp.Diagnostics.AddError(
 				"Create Error",
-				fmt.Sprintf("Server created but failed to reach active state: %s", err),
+				fmt.Sprintf("Server %s was created but failed to reach active state: %s", createdServerID, waitErrMsg),
 			)
+			resp.Diagnostics.Append(persistDiags...)
 			return
 		}
+		serverRes = waitedRes
 
 		// Associate floating IPs after server is ACTIVE (NICs ready)
-		resp.Diagnostics.Append(helper.AssociateFloatingIPsForServer(ctx, serverRes, planNetworkAttachments)...)
-		if resp.Diagnostics.HasError() {
+		assocDiags := helper.AssociateFloatingIPsForServer(ctx, serverRes, planNetworkAttachments)
+		if assocDiags.HasError() {
+			persistDiags := persistPartialCreatedServerState(
+				ctx,
+				serverRes,
+				plan,
+				planNetworkAttachments,
+				nil,
+				&resp.State,
+				resp.Private,
+			)
+			resp.Diagnostics.Append(assocDiags...)
+			resp.Diagnostics.Append(persistDiags...)
 			return
 		}
 
 		// Refresh server state after floating IP association to get updated NIC information
-		serverRes, err = vpsClient.Servers().Get(ctx, serverRes.Server.ID)
-		if err != nil {
+		refreshedRes, refreshErr := vpsClient.Servers().Get(ctx, createdServerID)
+		if refreshErr != nil || !isValidServerResponse(refreshedRes, createdServerID) {
+			refreshErrMsg := ""
+			if refreshErr != nil {
+				refreshErrMsg = refreshErr.Error()
+			} else {
+				refreshErrMsg = fmt.Sprintf("API returned an empty or mismatched server response for server %s", createdServerID)
+			}
+			persistDiags := persistPartialCreatedServerState(
+				ctx,
+				serverRes,
+				plan,
+				planNetworkAttachments,
+				nil,
+				&resp.State,
+				resp.Private,
+			)
 			resp.Diagnostics.AddError(
 				"Failed to refresh server after floating IP association",
-				fmt.Sprintf("Could not retrieve updated server state: %s", err.Error()),
+				fmt.Sprintf("Server %s was created, but could not retrieve updated server state: %s", createdServerID, refreshErrMsg),
 			)
+			resp.Diagnostics.Append(persistDiags...)
 			return
 		}
+		serverRes = refreshedRes
 	}
 
 	// Fetch NICs once to map server state cleanly.
 	isBuildCreate := strings.EqualFold(string(serverRes.Server.Status), string(servermodels.ServerStatusBuild))
 	nics, nicErr := serverRes.NICs().List(ctx)
 	if nicErr != nil {
-		// Persist created server ID and planned attachments before surfacing the error
-		// so the already-created server is never orphaned in VPS.
-		state, mapDiags := helper.MapServerWithNICsToState(ctx, serverRes, nil)
-		resp.Diagnostics.Append(mapDiags...)
-		plannedList, planListDiags := helper.BuildPlannedNetworkAttachments(ctx, planNetworkAttachments)
-		resp.Diagnostics.Append(planListDiags...)
-		if !resp.Diagnostics.HasError() {
-			defaultSGs := make(map[string]defaultSGState)
-			for _, p := range planNetworkAttachments {
-				if isExplicitlyEmptyList(ctx, p.SecurityGroupIDs) {
-					defaultSGs[p.NetworkID.ValueString()] = defaultSGState{Pending: true}
-				}
-			}
-			resp.Diagnostics.Append(saveDefaultSecurityGroupIDs(ctx, resp.Private, defaultSGs)...)
-			state.NetworkAttachment = plannedList
-			state.UserData = plan.UserData
-			state.Password = plan.Password
-			state.Keypair = plan.Keypair
-			state.WaitForActive = plan.WaitForActive
-			state.WaitForDeleted = plan.WaitForDeleted
-			state.Timeouts = plan.Timeouts
-			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-		}
+		// Persist created server ID, planned attachments, and private cleanup state before
+		// surfacing the error so the already-created server is never orphaned in VPS.
+		persistDiags := persistPartialCreatedServerState(
+			ctx,
+			serverRes,
+			plan,
+			planNetworkAttachments,
+			nil,
+			&resp.State,
+			resp.Private,
+		)
 		resp.Diagnostics.AddError(
 			"Create Error",
-			fmt.Sprintf("Server %s was created, but retrieving its network interfaces failed: %s", serverRes.Server.ID, nicErr),
+			fmt.Sprintf("Server %s was created, but retrieving its network interfaces failed: %s", createdServerID, nicErr),
 		)
+		resp.Diagnostics.Append(persistDiags...)
 		return
 	}
 
@@ -758,6 +1274,7 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 
 	resp.Diagnostics.Append(saveDefaultSecurityGroupIDs(ctx, resp.Private, defaultSGs)...)
+	resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, extractPlannedInlineFIPs(planNetworkAttachments))...)
 
 	// Preserve user-provided values that aren't returned by API.
 	state.UserData = plan.UserData // API doesn't return user_data for security
@@ -779,17 +1296,19 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
+	expectedServerID := state.ID.ValueString()
+
 	tflog.Debug(ctx, "Reading server", map[string]interface{}{
-		"id": state.ID.ValueString(),
+		"id": expectedServerID,
 	})
 
 	// Call API
 	vpsClient := r.client.VPS()
-	serverRes, err := vpsClient.Servers().Get(ctx, state.ID.ValueString())
+	serverRes, err := vpsClient.Servers().Get(ctx, expectedServerID)
 	if err != nil {
 		if helper.IsNotFound(err) {
 			tflog.Warn(ctx, "Server not found; removing from state", map[string]interface{}{
-				"id": state.ID.ValueString(),
+				"id": expectedServerID,
 			})
 			resp.State.RemoveResource(ctx)
 			return
@@ -802,10 +1321,10 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	if serverRes == nil || serverRes.Server == nil {
+	if !isValidServerResponse(serverRes, expectedServerID) {
 		resp.Diagnostics.AddError(
 			"Read Error",
-			fmt.Sprintf("Server %s returned empty server response", state.ID.ValueString()),
+			fmt.Sprintf("Server %s returned empty or mismatched server response", expectedServerID),
 		)
 		return
 	}
@@ -813,35 +1332,119 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 	// Handle terminal DELETED and transitional DELETING statuses explicitly.
 	if strings.EqualFold(string(serverRes.Server.Status), string(servermodels.ServerStatusDeleted)) {
 		tflog.Warn(ctx, "Server is in DELETED status; removing from state", map[string]interface{}{
-			"id": state.ID.ValueString(),
+			"id": expectedServerID,
 		})
 		resp.State.RemoveResource(ctx)
 		return
 	}
+
+	// Helper to additively seed pending_inline_fip_ids from prior state.NetworkAttachment
+	// before refresh overwrites public state (for upgraded pre-existing resources lacking
+	// the private key). Never clears any existing candidates.
+	seedPendingInlineFIPs := func() {
+		pendingFIPs, privDiags := loadPendingInlineFIPIDs(ctx, req.Private)
+		resp.Diagnostics.Append(privDiags...)
+		if privDiags.HasError() {
+			return
+		}
+		priorStateFIPs, stateFIPDiags := extractStateInlineFIPs(ctx, state.NetworkAttachment)
+		resp.Diagnostics.Append(stateFIPDiags...)
+		if stateFIPDiags.HasError() {
+			return
+		}
+		mergedFIPs, changed := mergePendingInlineFIPs(pendingFIPs, priorStateFIPs)
+		if changed {
+			resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, mergedFIPs)...)
+		}
+	}
+
 	if strings.EqualFold(string(serverRes.Server.Status), string(servermodels.ServerStatusDeleting)) {
 		tflog.Info(ctx, "Server is in DELETING status; retaining state", map[string]interface{}{
-			"id": state.ID.ValueString(),
+			"id": expectedServerID,
 		})
+		seedPendingInlineFIPs()
+		if resp.Diagnostics.HasError() {
+			return
+		}
 		state.Status = types.StringValue(string(serverRes.Server.Status))
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		return
 	}
 
-	// Fetch NICs explicitly: 404 removes the server from state; non-404 fails without clearing state.
+	// Fetch NICs explicitly: on 404, re-check Servers().Get before deciding whether to remove state.
 	nics, err := serverRes.NICs().List(ctx)
 	if err != nil {
 		if helper.IsNotFound(err) {
-			tflog.Warn(ctx, "Server not found while listing NICs; removing from state", map[string]interface{}{
-				"id": state.ID.ValueString(),
+			tflog.Warn(ctx, "NIC listing returned 404; re-checking server existence", map[string]interface{}{
+				"id": expectedServerID,
 			})
-			resp.State.RemoveResource(ctx)
+			recheckRes, recheckErr := vpsClient.Servers().Get(ctx, expectedServerID)
+			if recheckErr != nil {
+				if helper.IsNotFound(recheckErr) {
+					tflog.Warn(ctx, "Follow-up server Get confirmed 404; removing from state", map[string]interface{}{
+						"id": expectedServerID,
+					})
+					resp.State.RemoveResource(ctx)
+					return
+				}
+
+				resp.Diagnostics.AddError(
+					"Read Error",
+					fmt.Sprintf("Unable to verify existence of server %s after NIC listing returned 404: %s", expectedServerID, recheckErr),
+				)
+				return
+			}
+
+			if !isValidServerResponse(recheckRes, expectedServerID) {
+				resp.Diagnostics.AddError(
+					"Read Error",
+					fmt.Sprintf("Server %s returned empty or mismatched server response after NIC listing returned 404", expectedServerID),
+				)
+				return
+			}
+
+			if strings.EqualFold(string(recheckRes.Server.Status), string(servermodels.ServerStatusDeleted)) {
+				tflog.Warn(ctx, "Follow-up server Get confirmed DELETED status; removing from state", map[string]interface{}{
+					"id": expectedServerID,
+				})
+				resp.State.RemoveResource(ctx)
+				return
+			}
+
+			tflog.Warn(ctx, "Server still exists despite NIC listing 404; retaining server and prior network attachments", map[string]interface{}{
+				"id":     expectedServerID,
+				"status": recheckRes.Server.Status,
+			})
+			newState, mapDiags := helper.MapServerWithNICsToState(ctx, recheckRes, nil)
+			resp.Diagnostics.Append(mapDiags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			seedPendingInlineFIPs()
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			newState.NetworkAttachment = state.NetworkAttachment
+			newState.UserData = state.UserData
+			newState.Password = state.Password
+			newState.Keypair = state.Keypair
+			newState.WaitForActive = state.WaitForActive
+			newState.WaitForDeleted = state.WaitForDeleted
+			newState.Timeouts = state.Timeouts
+			resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 			return
 		}
 
 		resp.Diagnostics.AddError(
 			"Read Error",
-			fmt.Sprintf("Unable to list NICs for server %s: %s", state.ID.ValueString(), err),
+			fmt.Sprintf("Unable to list NICs for server %s: %s", expectedServerID, err),
 		)
+		return
+	}
+
+	// Additively seed pending inline FIP candidates from prior state before refresh overwrites public state.
+	seedPendingInlineFIPs()
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -1095,16 +1698,15 @@ func (r *ServerResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	// Get VPS client for operations
 	vpsClient := r.client.VPS()
 
-	// Disassociate all floating IPs owned by this server before deletion (T025).
-	var networkAttachments []resourcemodels.NetworkAttachmentModel
-	resp.Diagnostics.Append(state.NetworkAttachment.ElementsAs(ctx, &networkAttachments, false)...)
+	// Disassociate all floating IPs owned by this server before deletion (union of public state
+	// and private pending_inline_fip_ids cleanup candidates).
+	stateFIPs, stateFIPDiags := extractStateInlineFIPs(ctx, state.NetworkAttachment)
+	resp.Diagnostics.Append(stateFIPDiags...)
+	pendingFIPs, privFIPDiags := loadPendingInlineFIPIDs(ctx, req.Private)
+	resp.Diagnostics.Append(privFIPDiags...)
 	if !resp.Diagnostics.HasError() {
-		floatingIPIDs := make([]string, 0)
-		for _, attachment := range networkAttachments {
-			if !attachment.FloatingIPID.IsNull() && !attachment.FloatingIPID.IsUnknown() {
-				floatingIPIDs = append(floatingIPIDs, attachment.FloatingIPID.ValueString())
-			}
-		}
+		mergedFIPs, _ := mergePendingInlineFIPs(pendingFIPs, stateFIPs)
+		floatingIPIDs := flattenPendingInlineFIPIDs(mergedFIPs)
 		if len(floatingIPIDs) > 0 {
 			resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServer(ctx, vpsClient.FloatingIPs(), state.ID.ValueString(), floatingIPIDs)...)
 			if resp.Diagnostics.HasError() {
@@ -1188,8 +1790,10 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
+	serverID := state.ID.ValueString()
+
 	tflog.Debug(ctx, "Updating server", map[string]interface{}{
-		"id": state.ID.ValueString(),
+		"id": serverID,
 	})
 
 	// Build update request with only changed fields
@@ -1199,13 +1803,87 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
+	// Load private pending inline FIP candidates and additively union-merge prior state FIPs
+	// so pre-upgrade resources entering Update directly are covered.
+	pendingFIPs, privFIPDiags := loadPendingInlineFIPIDs(ctx, req.Private)
+	resp.Diagnostics.Append(privFIPDiags...)
+	priorStateFIPs, stateFIPDiags := extractStateInlineFIPs(ctx, state.NetworkAttachment)
+	resp.Diagnostics.Append(stateFIPDiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	pendingFIPs, pendingSeededFromPrior := mergePendingInlineFIPs(pendingFIPs, priorStateFIPs)
+
+	var planNetworkAttachments []resourcemodels.NetworkAttachmentModel
+	var stateNetworkAttachments []resourcemodels.NetworkAttachmentModel
+	resp.Diagnostics.Append(plan.NetworkAttachment.ElementsAs(ctx, &planNetworkAttachments, false)...)
+	resp.Diagnostics.Append(state.NetworkAttachment.ElementsAs(ctx, &stateNetworkAttachments, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	planFIPsByNetwork := make(map[string]string)
+	planUnknownFIPNetwork := make(map[string]bool)
+	anyPlanFIPUnknown := false
+	for _, att := range planNetworkAttachments {
+		nid := att.NetworkID.ValueString()
+		if att.FloatingIPID.IsUnknown() {
+			planUnknownFIPNetwork[nid] = true
+			anyPlanFIPUnknown = true
+			continue
+		}
+		if !att.FloatingIPID.IsNull() && att.FloatingIPID.ValueString() != "" {
+			planFIPsByNetwork[nid] = att.FloatingIPID.ValueString()
+		}
+	}
+
+	stateFIPsByNetwork := make(map[string]string)
+	knownFIPAddress := make(map[string]string)
+	for _, att := range stateNetworkAttachments {
+		if !att.FloatingIPID.IsNull() && !att.FloatingIPID.IsUnknown() && att.FloatingIPID.ValueString() != "" {
+			fipID := att.FloatingIPID.ValueString()
+			stateFIPsByNetwork[att.NetworkID.ValueString()] = fipID
+			if !att.FloatingIP.IsNull() && !att.FloatingIP.IsUnknown() && att.FloatingIP.ValueString() != "" {
+				knownFIPAddress[fipID] = att.FloatingIP.ValueString()
+			}
+		}
+	}
+
+	deletedNetworks := make(map[string]struct{}, len(updateCtx.NetworksToDelete))
+	for _, networkID := range updateCtx.NetworksToDelete {
+		deletedNetworks[networkID] = struct{}{}
+	}
+	plannedNetworkByFIP := make(map[string]string, len(planFIPsByNetwork))
+	for nid, fipID := range planFIPsByNetwork {
+		if _, deleted := deletedNetworks[nid]; !deleted && fipID != "" {
+			plannedNetworkByFIP[fipID] = nid
+		}
+	}
+
+	// Defensively detect hidden-candidate divergence against non-unknown planned floating_ip_id
+	// before branching on updateCtx.HasChanges.
+	if !updateCtx.HasChanges && hasHiddenPendingFIPDivergence(pendingFIPs, planNetworkAttachments) {
+		updateCtx.HasChanges = true
+	}
+
 	// Only call Update APIs if there are changes to apply
 	if updateCtx.HasChanges {
+		if pendingSeededFromPrior {
+			resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
+
 		vpsClient := r.client.VPS()
+		disassociatedFIPSet := make(map[string]struct{})
+		reassociateNetworks := make(map[string]bool)
+		missingDeleteNetworks := make(map[string]bool)
+		deferredDisassociatedOnDeleted := make(map[string][]string)
 
 		// Update server attributes if needed
 		if updateCtx.ServerUpdate.Name != "" || updateCtx.ServerUpdate.Description != "" {
-			_, err := vpsClient.Servers().Update(ctx, state.ID.ValueString(), updateCtx.ServerUpdate)
+			_, err := vpsClient.Servers().Update(ctx, serverID, updateCtx.ServerUpdate)
 			if err != nil {
 				resp.Diagnostics.AddError(
 					"Update Error",
@@ -1215,7 +1893,7 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 			}
 
 			tflog.Info(ctx, "Server update API called", map[string]interface{}{
-				"id":                  state.ID.ValueString(),
+				"id":                  serverID,
 				"name_changed":        updateCtx.ServerUpdate.Name != "",
 				"description_changed": updateCtx.ServerUpdate.Description != "",
 			})
@@ -1223,11 +1901,18 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 
 		// Handle network attachment changes (delete, create, update)
 		if len(updateCtx.NetworksToDelete) > 0 || len(updateCtx.NetworksToCreate) > 0 || len(updateCtx.NetworkChanges) > 0 {
-			serverRes, err := vpsClient.Servers().Get(ctx, state.ID.ValueString())
+			serverRes, err := vpsClient.Servers().Get(ctx, serverID)
 			if err != nil {
 				resp.Diagnostics.AddError(
 					"Update Error",
 					fmt.Sprintf("Unable to get server for NIC updates: %s", err),
+				)
+				return
+			}
+			if !isValidServerResponse(serverRes, serverID) {
+				resp.Diagnostics.AddError(
+					"Update Error",
+					fmt.Sprintf("Server %s returned empty or mismatched server response for NIC updates", serverID),
 				)
 				return
 			}
@@ -1243,7 +1928,7 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 			}
 
 			// Build a map of network IDs to NIC IDs
-			nicByNetwork := make(map[string]string)
+			nicByNetwork := make(map[string]string, len(nics))
 			for _, nic := range nics {
 				nicByNetwork[nic.NetworkID] = nic.ID
 			}
@@ -1329,30 +2014,303 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 				})
 			}
 
-			// Step 2: Delete removed NICs (safe now that new NICs are created)
-			for _, networkID := range updateCtx.NetworksToDelete {
-				nicID, exists := nicByNetwork[networkID]
-				if !exists {
-					tflog.Warn(ctx, "NIC not found for deletion (may already be removed)", map[string]interface{}{
-						"network_id": networkID,
+			// Step 2: Disassociate any floating IPs that live on (or belong to) removed networks
+			// BEFORE deleting those NICs. Resolve the live source NIC for every known FIP across
+			// all current NICs so a FIP recorded under a retained candidate network (e.g. A -> FIP)
+			// that is actually live on deleted NIC B is still disassociated before B is deleted,
+			// while a FIP live on a surviving NIC is never detached during pre-NIC-delete cleanup.
+			if len(updateCtx.NetworksToDelete) > 0 {
+				sortedDeleteNetworks := sortedCopy(updateCtx.NetworksToDelete)
+				deleteSourcesByFIP := make(map[string][]string)
+				allKnownFIPSet := make(map[string]struct{})
+				for _, networkID := range sortedDeleteNetworks {
+					var netCandidates []string
+					if stateFIP, ok := stateFIPsByNetwork[networkID]; ok && stateFIP != "" {
+						netCandidates = append(netCandidates, stateFIP)
+					}
+					netCandidates = append(netCandidates, pendingFIPs[networkID]...)
+					for _, candFIP := range dedupeSortedStrings(netCandidates) {
+						deleteSourcesByFIP[candFIP] = append(deleteSourcesByFIP[candFIP], networkID)
+						allKnownFIPSet[candFIP] = struct{}{}
+					}
+				}
+				for _, fipID := range stateFIPsByNetwork {
+					if fipID != "" {
+						allKnownFIPSet[fipID] = struct{}{}
+					}
+				}
+				for _, fipIDs := range pendingFIPs {
+					for _, fipID := range fipIDs {
+						if fipID != "" {
+							allKnownFIPSet[fipID] = struct{}{}
+						}
+					}
+				}
+				observedDeletedNICFIPs := make(map[string][]string)
+				for _, nic := range nics {
+					if _, isDel := deletedNetworks[nic.NetworkID]; isDel {
+						if nic.FloatingIP != nil && nic.FloatingIP.ID != "" {
+							allKnownFIPSet[nic.FloatingIP.ID] = struct{}{}
+							observedDeletedNICFIPs[nic.NetworkID] = append(observedDeletedNICFIPs[nic.NetworkID], nic.FloatingIP.ID)
+						}
+					}
+				}
+
+				// Persist any FIPs newly discovered on deleted NICs BEFORE fallible lookup or
+				// disassociation calls so a cleanup error never loses their cleanup record.
+				if len(observedDeletedNICFIPs) > 0 {
+					var observedChanged bool
+					pendingFIPs, observedChanged = mergePendingInlineFIPs(pendingFIPs, observedDeletedNICFIPs)
+					if observedChanged {
+						resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+						if resp.Diagnostics.HasError() {
+							return
+						}
+					}
+				}
+
+				knownFIPIDs := make([]string, 0, len(allKnownFIPSet))
+				for fipID := range allKnownFIPSet {
+					knownFIPIDs = append(knownFIPIDs, fipID)
+				}
+				sort.Strings(knownFIPIDs)
+
+				var deletedNetFIPs []string
+				deletedExpectedPorts := make(map[string]string)
+				disassociatedOnDeletedNet := make(map[string][]string) // deletedNetID -> []fipID disassociated for that NIC
+				liveOwnerSeeds := make(map[string][]string)            // liveNetID -> []fipID to persist before deleting stale NICs or running reconciliation
+
+				for _, candFIP := range knownFIPIDs {
+					sourceNets := dedupeSortedStrings(deleteSourcesByFIP[candFIP])
+					inDeletedSources := len(sourceNets) > 0
+					plannedNetID, wantedElsewhere := plannedNetworkByFIP[candFIP]
+
+					fip, getErr := vpsClient.FloatingIPs().Get(ctx, candFIP)
+					if getErr != nil && !helper.IsNotFound(getErr) {
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Unable to inspect floating IP %s before deleting NICs %v on server %s: %s", candFIP, sortedDeleteNetworks, serverID, getErr),
+						)
+						return
+					}
+					if getErr != nil {
+						// 404: if wanted elsewhere let association step report it; otherwise if on a deleted
+						// source network let DisassociateFloatingIPsForServerPorts skip 404 cleanly.
+						if wantedElsewhere {
+							reassociateNetworks[plannedNetID] = true
+						} else if inDeletedSources {
+							deletedNetFIPs = append(deletedNetFIPs, candFIP)
+						}
+						continue
+					}
+					if !isValidFloatingIPResponse(fip, candFIP) {
+						gotID := ""
+						if fip != nil {
+							gotID = fip.ID
+						}
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Floating IP %s returned empty or mismatched floating IP response (got id %q) before deleting NICs %v on server %s", candFIP, gotID, sortedDeleteNetworks, serverID),
+						)
+						return
+					}
+					if fip.Address != "" {
+						knownFIPAddress[candFIP] = fip.Address
+					}
+					if fip.DeviceType != "server" || fip.DeviceID != serverID {
+						if wantedElsewhere {
+							reassociateNetworks[plannedNetID] = true
+						} else if inDeletedSources {
+							deletedNetFIPs = append(deletedNetFIPs, candFIP)
+						}
+						continue
+					}
+
+					// Resolve the single live NIC across ALL current NICs.
+					var liveNIC *servermodels.ServerNIC
+					for _, nic := range nics {
+						if ok, _, _ := isFIPConfirmedOnNIC(fip, candFIP, serverID, nic.NetworkID, nic, nics); ok {
+							liveNIC = nic
+							break
+						}
+					}
+
+					if liveNIC != nil {
+						if _, liveOnDeleted := deletedNetworks[liveNIC.NetworkID]; liveOnDeleted {
+							// Live on a deleted NIC: pre-NIC-delete phase owns disassociation before NIC deletion.
+							// Only the confirmed live NIC owns FIP-wide cleanup, and we seed liveNIC.NetworkID
+							// in private state before deleting any stale source NIC so partial deletion failure
+							// on liveNIC can never lose the sole candidate.
+							if wantedElsewhere {
+								deletedExpectedPorts[candFIP] = liveNIC.ID
+								reassociateNetworks[plannedNetID] = true
+							}
+							deletedNetFIPs = append(deletedNetFIPs, candFIP)
+							disassociatedOnDeletedNet[liveNIC.NetworkID] = append(disassociatedOnDeletedNet[liveNIC.NetworkID], candFIP)
+							liveOwnerSeeds[liveNIC.NetworkID] = append(liveOwnerSeeds[liveNIC.NetworkID], candFIP)
+							continue
+						}
+
+						// Live on a surviving (non-deleted) NIC (either plannedNetID or another surviving NIC):
+						// skip pre-NIC-delete disassociation and seed the live surviving NIC in private state
+						// immediately (via liveOwnerSeeds) before NIC deletion and remaining-network
+						// reconciliation so a missing deleted source NIC A never blocks a B->C move.
+						if inDeletedSources {
+							destNet := liveNIC.NetworkID
+							tflog.Debug(ctx, "Skipping pre-NIC-delete disassociation for floating IP live on surviving NIC", map[string]interface{}{
+								"server_id":        serverID,
+								"deleted_networks": sourceNets,
+								"live_network_id":  destNet,
+								"floating_ip_id":   candFIP,
+							})
+							liveOwnerSeeds[destNet] = append(liveOwnerSeeds[destNet], candFIP)
+						}
+						continue
+					}
+
+					// Not cleanly confirmed on any single NIC (conflicting or ambiguous).
+					linkedToDeleted := inDeletedSources
+					var linkedDeletedNets []string
+					linkedDeletedNets = append(linkedDeletedNets, sourceNets...)
+					if fip.PortID != "" {
+						for _, nic := range nics {
+							if _, isDel := deletedNetworks[nic.NetworkID]; isDel && nic.ID == fip.PortID {
+								linkedToDeleted = true
+								linkedDeletedNets = append(linkedDeletedNets, nic.NetworkID)
+							}
+						}
+					}
+					for _, nic := range nics {
+						if _, isDel := deletedNetworks[nic.NetworkID]; isDel && nic.FloatingIP != nil && nic.FloatingIP.ID == candFIP {
+							linkedToDeleted = true
+							linkedDeletedNets = append(linkedDeletedNets, nic.NetworkID)
+						}
+					}
+					if !linkedToDeleted {
+						continue
+					}
+					if wantedElsewhere {
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf(
+								"Floating IP %s is attached to server %s with conflicting or ambiguous NIC observations while deleting networks %v and keeping it planned on network %s (port_id %q)",
+								candFIP, serverID, sortedDeleteNetworks, plannedNetID, fip.PortID,
+							),
+						)
+						return
+					}
+					deletedNetFIPs = append(deletedNetFIPs, candFIP)
+					if sortedLinked := dedupeSortedStrings(linkedDeletedNets); len(sortedLinked) > 0 {
+						// Assign FIP-wide cleanup to the last linked deleted NIC in deletion order and
+						// ensure it is seeded in private state before earlier NIC deletions run.
+						lastDelNet := sortedLinked[len(sortedLinked)-1]
+						disassociatedOnDeletedNet[lastDelNet] = append(disassociatedOnDeletedNet[lastDelNet], candFIP)
+						liveOwnerSeeds[lastDelNet] = append(liveOwnerSeeds[lastDelNet], candFIP)
+					}
+				}
+				deletedNetFIPs = dedupeSortedStrings(deletedNetFIPs)
+
+				if len(liveOwnerSeeds) > 0 {
+					var seededChanged bool
+					pendingFIPs, seededChanged = mergePendingInlineFIPs(pendingFIPs, liveOwnerSeeds)
+					if seededChanged {
+						resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+						if resp.Diagnostics.HasError() {
+							return
+						}
+					}
+				}
+
+				if len(deletedNetFIPs) > 0 {
+					tflog.Debug(ctx, "Disassociating floating IPs before deleting removed NICs", map[string]interface{}{
+						"id":    serverID,
+						"count": len(deletedNetFIPs),
 					})
-					continue
+					resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServerPorts(ctx, vpsClient.FloatingIPs(), serverID, deletedNetFIPs, deletedExpectedPorts, verifyEmptyPortSourceNIC(serverRes))...)
+					if resp.Diagnostics.HasError() {
+						return
+					}
+					for _, id := range deletedNetFIPs {
+						disassociatedFIPSet[id] = struct{}{}
+					}
 				}
 
-				err := nicsClient.Delete(ctx, nicID)
-				if err != nil {
-					resp.Diagnostics.AddError(
-						"Update Error",
-						fmt.Sprintf("Unable to delete NIC for network %s: %s", networkID, err),
-					)
-					return
+				// Pre-populate missingDeleteNetworks from the initial NIC list BEFORE processing
+				// any deletions so candidate-clearing guards are independent of sort order.
+				for _, networkID := range sortedDeleteNetworks {
+					if _, exists := nicByNetwork[networkID]; !exists {
+						missingDeleteNetworks[networkID] = true
+					}
 				}
 
-				tflog.Info(ctx, "NIC deleted", map[string]interface{}{
-					"id":         state.ID.ValueString(),
-					"network_id": networkID,
-					"nic_id":     nicID,
-				})
+				for _, networkID := range sortedDeleteNetworks {
+					nicID, exists := nicByNetwork[networkID]
+					if !exists {
+						// Do not clear private candidates yet: a transiently missing NIC may
+						// reappear on the post-update NIC list and must be confirmed absent
+						// before its candidates are cleared.
+						tflog.Warn(ctx, "NIC not found for deletion (deferring candidate cleanup until post-update recheck)", map[string]interface{}{
+							"network_id": networkID,
+						})
+						if len(disassociatedOnDeletedNet[networkID]) > 0 {
+							deferredDisassociatedOnDeleted[networkID] = append([]string(nil), disassociatedOnDeletedNet[networkID]...)
+						}
+						continue
+					}
+
+					err := nicsClient.Delete(ctx, nicID)
+					if err != nil {
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Unable to delete NIC for network %s: %s", networkID, err),
+						)
+						return
+					}
+					tflog.Info(ctx, "NIC deleted", map[string]interface{}{
+						"id":         serverID,
+						"network_id": networkID,
+						"nic_id":     nicID,
+					})
+
+					// Both disassociation and NIC deletion succeeded for this network: remove FIPs
+					// disassociated for this deleted NIC (including any stale retained-network
+					// references), clear the deleted network entry, and flush private state.
+					// (Any live surviving destination was already persisted via liveOwnerSeeds.)
+					if disassocIDs := dedupeSortedStrings(disassociatedOnDeletedNet[networkID]); len(disassocIDs) > 0 {
+						for _, fipID := range disassocIDs {
+							for netID := range pendingFIPs {
+								if missingDeleteNetworks[netID] {
+									continue
+								}
+								pendingFIPs = removePendingInlineFIPFromNetwork(pendingFIPs, netID, fipID)
+							}
+						}
+					}
+					var removedForNet []string
+					if stateFIP, ok := stateFIPsByNetwork[networkID]; ok && stateFIP != "" {
+						if _, wantedElsewhere := plannedNetworkByFIP[stateFIP]; !wantedElsewhere {
+							removedForNet = append(removedForNet, stateFIP)
+						}
+					}
+					for _, candFIP := range pendingFIPs[networkID] {
+						if _, wantedElsewhere := plannedNetworkByFIP[candFIP]; !wantedElsewhere {
+							removedForNet = append(removedForNet, candFIP)
+						}
+					}
+					delete(pendingFIPs, networkID)
+					if legacyIDs, hasLegacy := pendingFIPs[legacyPendingInlineFIPWildcardKey]; hasLegacy && len(removedForNet) > 0 {
+						filteredLegacy := removePendingInlineFIPIDs(map[string][]string{legacyPendingInlineFIPWildcardKey: legacyIDs}, removedForNet)
+						if kept, ok := filteredLegacy[legacyPendingInlineFIPWildcardKey]; ok {
+							pendingFIPs[legacyPendingInlineFIPWildcardKey] = kept
+						} else {
+							delete(pendingFIPs, legacyPendingInlineFIPWildcardKey)
+						}
+					}
+					resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+					if resp.Diagnostics.HasError() {
+						return
+					}
+				}
 			}
 
 			// Step 3: Update security groups for existing networks
@@ -1401,111 +2359,407 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 			"timeout": timeout.String(),
 		})
 
-		serverRes, err := helper.WaitForServerActive(ctx, vpsClient.Servers(), state.ID.ValueString(), timeout)
-		if err != nil {
+		waitedRes, err := helper.WaitForServerActive(ctx, vpsClient.Servers(), serverID, timeout)
+		if err != nil || !isValidServerResponse(waitedRes, serverID) || !strings.EqualFold(string(waitedRes.Server.Status), string(servermodels.ServerStatusActive)) {
+			errMsg := ""
+			if err != nil {
+				errMsg = err.Error()
+			} else if !isValidServerResponse(waitedRes, serverID) {
+				errMsg = fmt.Sprintf("API returned an empty or mismatched server response for server %s", serverID)
+			} else {
+				errMsg = fmt.Sprintf("server %s returned status %s instead of ACTIVE", serverID, waitedRes.Server.Status)
+			}
 			resp.Diagnostics.AddError(
 				"Update Error",
-				fmt.Sprintf("Server updated but failed to return to active state: %s", err),
+				fmt.Sprintf("Server updated but failed to return to active state: %s", errMsg),
 			)
 			return
 		}
+		serverRes := waitedRes
 
-		// Handle floating IP changes (T024: associate/disassociate based on plan vs state)
-		var planNetworkAttachments []resourcemodels.NetworkAttachmentModel
-		var stateNetworkAttachments []resourcemodels.NetworkAttachmentModel
-		resp.Diagnostics.Append(plan.NetworkAttachment.ElementsAs(ctx, &planNetworkAttachments, false)...)
-		resp.Diagnostics.Append(state.NetworkAttachment.ElementsAs(ctx, &stateNetworkAttachments, false)...)
+		// Reconcile ordinary FIP removals and replacements on remaining networks against BOTH
+		// public state and hidden pending_inline_fip_ids (even when delayed Read cleared public state).
+		remainingNetworksSet := make(map[string]struct{})
+		for networkID := range stateFIPsByNetwork {
+			if _, deleted := deletedNetworks[networkID]; !deleted {
+				remainingNetworksSet[networkID] = struct{}{}
+			}
+		}
+		for networkID := range pendingFIPs {
+			if networkID == legacyPendingInlineFIPWildcardKey {
+				continue
+			}
+			if _, deleted := deletedNetworks[networkID]; !deleted {
+				remainingNetworksSet[networkID] = struct{}{}
+			}
+		}
 
-		if !resp.Diagnostics.HasError() {
-			// Build maps for easy comparison
-			planFIPsByNetwork := make(map[string]string)
-			stateFIPsByNetwork := make(map[string]string)
+		// Group remaining-network removal/move candidates by FIP ID so each FIP is resolved once
+		// even when private state retains multiple stale source candidates for the same FIP.
+		candidateSourcesByFIP := make(map[string][]string)
+		needsMovedFIPCheck := false
+		for networkID := range remainingNetworksSet {
+			if planUnknownFIPNetwork[networkID] {
+				continue
+			}
+			planFIPID := planFIPsByNetwork[networkID]
 
-			for _, att := range planNetworkAttachments {
-				if !att.FloatingIPID.IsNull() && !att.FloatingIPID.IsUnknown() {
-					planFIPsByNetwork[att.NetworkID.ValueString()] = att.FloatingIPID.ValueString()
+			var candidates []string
+			if stateFIP, ok := stateFIPsByNetwork[networkID]; ok && stateFIP != "" {
+				candidates = append(candidates, stateFIP)
+			}
+			candidates = append(candidates, pendingFIPs[networkID]...)
+			for _, candFIP := range dedupeSortedStrings(candidates) {
+				if candFIP != planFIPID {
+					candidateSourcesByFIP[candFIP] = append(candidateSourcesByFIP[candFIP], networkID)
+					if plannedNetID, wantedElsewhere := plannedNetworkByFIP[candFIP]; wantedElsewhere && plannedNetID != networkID {
+						needsMovedFIPCheck = true
+					}
 				}
 			}
+		}
 
-			for _, att := range stateNetworkAttachments {
-				if !att.FloatingIPID.IsNull() && !att.FloatingIPID.IsUnknown() {
-					stateFIPsByNetwork[att.NetworkID.ValueString()] = att.FloatingIPID.ValueString()
+		if legacyCandidates, hasLegacy := pendingFIPs[legacyPendingInlineFIPWildcardKey]; hasLegacy && !anyPlanFIPUnknown {
+			for _, candFIP := range legacyCandidates {
+				if _, kept := plannedNetworkByFIP[candFIP]; !kept {
+					candidateSourcesByFIP[candFIP] = append(candidateSourcesByFIP[candFIP], legacyPendingInlineFIPWildcardKey)
 				}
 			}
+		}
 
-			// Find floating IPs to disassociate (in state but not in plan, or changed)
-			floatingIPsToDisassociate := make([]string, 0)
-			for networkID, stateFIPID := range stateFIPsByNetwork {
-				planFIPID, existsInPlan := planFIPsByNetwork[networkID]
-				if !existsInPlan {
-					// Floating IP removed from this network
-					floatingIPsToDisassociate = append(floatingIPsToDisassociate, stateFIPID)
-				} else if planFIPID != stateFIPID {
-					// Floating IP changed for this network - disassociate old one
-					floatingIPsToDisassociate = append(floatingIPsToDisassociate, stateFIPID)
-				}
+		var reconcileNICs []*servermodels.ServerNIC
+		reconcileNICByNetwork := make(map[string]*servermodels.ServerNIC)
+		if needsMovedFIPCheck {
+			var nicListErr error
+			reconcileNICs, nicListErr = serverRes.NICs().List(ctx)
+			if nicListErr != nil {
+				resp.Diagnostics.AddError(
+					"Update Error",
+					fmt.Sprintf("Unable to list server NICs before floating IP reconciliation for server %s: %s", serverID, nicListErr),
+				)
+				return
 			}
+			for _, nic := range reconcileNICs {
+				reconcileNICByNetwork[nic.NetworkID] = nic
+			}
+		}
 
-			// Disassociate removed/changed floating IPs
-			if len(floatingIPsToDisassociate) > 0 {
-				tflog.Debug(ctx, "Disassociating floating IPs during update", map[string]interface{}{
-					"count": len(floatingIPsToDisassociate),
-				})
-				resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServer(ctx, vpsClient.FloatingIPs(), state.ID.ValueString(), floatingIPsToDisassociate)...)
-				if resp.Diagnostics.HasError() {
-					return
-				}
+		type movedFIPPrune struct {
+			sourceNetworkIDs []string
+			plannedNetworkID string
+			fipID            string
+		}
+		candidateFIPIDs := make([]string, 0, len(candidateSourcesByFIP))
+		for fipID := range candidateSourcesByFIP {
+			candidateFIPIDs = append(candidateFIPIDs, fipID)
+		}
+		sort.Strings(candidateFIPIDs)
 
-				// Wait briefly for disassociation to propagate through the cloud API
-				time.Sleep(3 * time.Second)
-
-				// Refresh server state after disassociation to get updated NIC information
-				serverRes, err = vpsClient.Servers().Get(ctx, serverRes.Server.ID)
-				if err != nil {
+		var floatingIPsToDisassociate []string
+		reconcileExpectedPorts := make(map[string]string)
+		var stalePairsToPrune []movedFIPPrune
+		for _, candFIP := range candidateFIPIDs {
+			sourceNets := dedupeSortedStrings(candidateSourcesByFIP[candFIP])
+			if plannedNetID, wantedElsewhere := plannedNetworkByFIP[candFIP]; wantedElsewhere {
+				fip, getErr := vpsClient.FloatingIPs().Get(ctx, candFIP)
+				if getErr != nil && !helper.IsNotFound(getErr) {
 					resp.Diagnostics.AddError(
-						"Failed to refresh server after floating IP disassociation",
-						fmt.Sprintf("Could not retrieve updated server state: %s", err.Error()),
+						"Update Error",
+						fmt.Sprintf("Unable to inspect floating IP %s before reconciliation on server %s: %s", candFIP, serverID, getErr),
 					)
 					return
 				}
-			}
-
-			// Find floating IPs to associate (in plan but not in state, or changed)
-			floatingIPsToAssociate := make([]resourcemodels.NetworkAttachmentModel, 0)
-			for _, planAtt := range planNetworkAttachments {
-				if planAtt.FloatingIPID.IsNull() || planAtt.FloatingIPID.IsUnknown() {
+				if getErr == nil {
+					if !isValidFloatingIPResponse(fip, candFIP) {
+						gotID := ""
+						if fip != nil {
+							gotID = fip.ID
+						}
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Floating IP %s returned empty or mismatched floating IP response (got id %q) before reconciliation on server %s", candFIP, gotID, serverID),
+						)
+						return
+					}
+					if fip.Address != "" {
+						knownFIPAddress[candFIP] = fip.Address
+					}
+					if fip.DeviceType == "server" && fip.DeviceID == serverID {
+						confirmedOnPlanned, _, _ := isFIPConfirmedOnNIC(fip, candFIP, serverID, plannedNetID, reconcileNICByNetwork[plannedNetID], reconcileNICs)
+						if confirmedOnPlanned {
+							tflog.Debug(ctx, "Migrating stale cleanup candidates for floating IP already confirmed on planned NIC", map[string]interface{}{
+								"server_id":          serverID,
+								"stale_networks":     sourceNets,
+								"planned_network_id": plannedNetID,
+								"floating_ip_id":     candFIP,
+							})
+							stalePairsToPrune = append(stalePairsToPrune, movedFIPPrune{
+								sourceNetworkIDs: sourceNets,
+								plannedNetworkID: plannedNetID,
+								fipID:            candFIP,
+							})
+							continue
+						}
+						confirmedSourceNICID := ""
+						for _, nic := range reconcileNICs {
+							if nic.NetworkID == plannedNetID {
+								continue
+							}
+							if ok, _, _ := isFIPConfirmedOnNIC(fip, candFIP, serverID, nic.NetworkID, nic, reconcileNICs); ok {
+								confirmedSourceNICID = nic.ID
+								break
+							}
+						}
+						if confirmedSourceNICID == "" {
+							resp.Diagnostics.AddError(
+								"Update Error",
+								fmt.Sprintf(
+									"Floating IP %s is attached to server %s with conflicting or ambiguous NIC observations between source networks %v and planned network %s (port_id %q)",
+									candFIP, serverID, sourceNets, plannedNetID, fip.PortID,
+								),
+							)
+							return
+						}
+						// Cleanly attached to a single live source NIC: verify that port immediately
+						// before disassociation and ensure plannedNetID runs association afterward.
+						reconcileExpectedPorts[candFIP] = confirmedSourceNICID
+						reassociateNetworks[plannedNetID] = true
+					} else {
+						// Detached or owned by another server: skip disassociation and let association step handle it.
+						reassociateNetworks[plannedNetID] = true
+						continue
+					}
+				} else {
+					// 404: skip disassociation and let association step report the missing planned FIP.
+					reassociateNetworks[plannedNetID] = true
 					continue
 				}
+			}
+			floatingIPsToDisassociate = append(floatingIPsToDisassociate, candFIP)
+		}
 
-				networkID := planAtt.NetworkID.ValueString()
-				planFIPID := planAtt.FloatingIPID.ValueString()
-				stateFIPID, existsInState := stateFIPsByNetwork[networkID]
+		if len(stalePairsToPrune) > 0 {
+			// Atomically add destination candidates and prune stale source candidates in the same
+			// private-state write so a later Update failure can never erase the FIP cleanup record.
+			for _, p := range stalePairsToPrune {
+				pendingFIPs, _ = mergePendingInlineFIPs(pendingFIPs, map[string][]string{p.plannedNetworkID: {p.fipID}})
+				for _, srcNet := range p.sourceNetworkIDs {
+					pendingFIPs = removePendingInlineFIPFromNetwork(pendingFIPs, srcNet, p.fipID)
+				}
+			}
+			resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
 
-				if !existsInState || stateFIPID != planFIPID {
-					// New floating IP or changed floating IP for this network
-					floatingIPsToAssociate = append(floatingIPsToAssociate, planAtt)
+		floatingIPsToDisassociate = dedupeSortedStrings(floatingIPsToDisassociate)
+
+		// Disassociate removed/changed floating IPs
+		if len(floatingIPsToDisassociate) > 0 {
+			tflog.Debug(ctx, "Disassociating floating IPs during update", map[string]interface{}{
+				"id":    serverID,
+				"count": len(floatingIPsToDisassociate),
+			})
+			resp.Diagnostics.Append(helper.DisassociateFloatingIPsForServerPorts(ctx, vpsClient.FloatingIPs(), serverID, floatingIPsToDisassociate, reconcileExpectedPorts, verifyEmptyPortSourceNIC(serverRes))...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			for _, id := range floatingIPsToDisassociate {
+				disassociatedFIPSet[id] = struct{}{}
+			}
+
+			// Clear only explicitly disassociated candidates outside missingDeleteNetworks
+			// (missing deleted NICs keep their entries until the final NIC list confirms absence)
+			// and flush private state immediately.
+			for _, fipID := range floatingIPsToDisassociate {
+				for netID := range pendingFIPs {
+					if missingDeleteNetworks[netID] {
+						continue
+					}
+					pendingFIPs = removePendingInlineFIPFromNetwork(pendingFIPs, netID, fipID)
+				}
+			}
+			resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+
+			// Wait briefly for disassociation to propagate through the cloud API.
+			if fipDisassociatePropagateDelay > 0 {
+				select {
+				case <-ctx.Done():
+					resp.Diagnostics.AddError("Update Error", fmt.Sprintf("Context canceled waiting for floating IP disassociation propagation: %s", ctx.Err()))
+					return
+				case <-time.After(fipDisassociatePropagateDelay):
 				}
 			}
 
-			// Associate new/changed floating IPs
-			if len(floatingIPsToAssociate) > 0 {
+			// Refresh server state after disassociation to get updated NIC information.
+			refreshedRes, refreshErr := vpsClient.Servers().Get(ctx, serverID)
+			if refreshErr != nil || !isValidServerResponse(refreshedRes, serverID) {
+				errMsg := ""
+				if refreshErr != nil {
+					errMsg = refreshErr.Error()
+				} else {
+					errMsg = fmt.Sprintf("API returned an empty or mismatched server response for server %s", serverID)
+				}
+				resp.Diagnostics.AddError(
+					"Failed to refresh server after floating IP disassociation",
+					fmt.Sprintf("Could not retrieve updated server state: %s", errMsg),
+				)
+				return
+			}
+			serverRes = refreshedRes
+		}
+
+		// Find floating IPs to associate (in plan but not in public state, changed, or explicitly
+		// flagged for re-association after detaching from another NIC).
+		floatingIPsToAssociate := make([]resourcemodels.NetworkAttachmentModel, 0)
+		for _, planAtt := range planNetworkAttachments {
+			if planAtt.FloatingIPID.IsNull() || planAtt.FloatingIPID.IsUnknown() || planAtt.FloatingIPID.ValueString() == "" {
+				continue
+			}
+
+			networkID := planAtt.NetworkID.ValueString()
+			planFIPID := planAtt.FloatingIPID.ValueString()
+			stateFIPID, existsInState := stateFIPsByNetwork[networkID]
+
+			if !existsInState || stateFIPID != planFIPID || reassociateNetworks[networkID] {
+				floatingIPsToAssociate = append(floatingIPsToAssociate, planAtt)
+			}
+		}
+
+		confirmedOrAssociatedFIPs := make(map[string]string)
+		confirmedFIPAddress := make(map[string]string)
+
+		// Verify server ownership and authoritative intended-NIC confirmation in strict precedence
+		// order before associating new/changed floating IPs.
+		if len(floatingIPsToAssociate) > 0 {
+			currentNICs, nicListErr := serverRes.NICs().List(ctx)
+			if nicListErr != nil {
+				resp.Diagnostics.AddError(
+					"Update Error",
+					fmt.Sprintf("Unable to list server NICs before floating IP association for server %s: %s", serverID, nicListErr),
+				)
+				return
+			}
+			currentNICByNetwork := make(map[string]*servermodels.ServerNIC, len(currentNICs))
+			for _, nic := range currentNICs {
+				currentNICByNetwork[nic.NetworkID] = nic
+			}
+
+			remainingToAssociate := make([]resourcemodels.NetworkAttachmentModel, 0, len(floatingIPsToAssociate))
+			for _, planAtt := range floatingIPsToAssociate {
+				networkID := planAtt.NetworkID.ValueString()
+				planFIPID := planAtt.FloatingIPID.ValueString()
+				targetNIC := currentNICByNetwork[networkID]
+
+				fip, getErr := vpsClient.FloatingIPs().Get(ctx, planFIPID)
+				if getErr != nil && !helper.IsNotFound(getErr) {
+					resp.Diagnostics.AddError(
+						"Update Error",
+						fmt.Sprintf("Unable to inspect floating IP %s before association on server %s: %s", planFIPID, serverID, getErr),
+					)
+					return
+				}
+				if getErr == nil {
+					if !isValidFloatingIPResponse(fip, planFIPID) {
+						gotID := ""
+						if fip != nil {
+							gotID = fip.ID
+						}
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Floating IP %s returned empty or mismatched floating IP response (got id %q) before association on server %s", planFIPID, gotID, serverID),
+						)
+						return
+					}
+					if fip.Address != "" {
+						knownFIPAddress[planFIPID] = fip.Address
+					}
+					confirmed, conflicted, otherNICNetworkID := isFIPConfirmedOnNIC(fip, planFIPID, serverID, networkID, targetNIC, currentNICs)
+					if conflicted {
+						targetNICID := ""
+						if targetNIC != nil {
+							targetNICID = targetNIC.ID
+						}
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf(
+								"Floating IP %s is attached to server %s with conflicting or different-NIC evidence for planned network %s (target NIC %q, floating IP port_id %q, other NIC network %q)",
+								planFIPID, serverID, networkID, targetNICID, fip.PortID, otherNICNetworkID,
+							),
+						)
+						return
+					}
+					if confirmed {
+						tflog.Debug(ctx, "Floating IP already authoritatively confirmed on target NIC; skipping redundant associate", map[string]interface{}{
+							"server_id":      serverID,
+							"network_id":     networkID,
+							"floating_ip_id": planFIPID,
+							"nic_id":         targetNIC.ID,
+						})
+						pendingFIPs, _ = mergePendingInlineFIPs(pendingFIPs, map[string][]string{networkID: {planFIPID}})
+						confirmedOrAssociatedFIPs[networkID] = planFIPID
+						if fip.Address != "" {
+							confirmedFIPAddress[networkID] = fip.Address
+						} else if targetNIC != nil && targetNIC.FloatingIP != nil && targetNIC.FloatingIP.Address != "" {
+							confirmedFIPAddress[networkID] = targetNIC.FloatingIP.Address
+						}
+						continue
+					}
+				}
+
+				remainingToAssociate = append(remainingToAssociate, planAtt)
+			}
+
+			// Record and flush all confirmed and attempted FIPs into resp.Private BEFORE calling
+			// AssociateFloatingIPsForServer so partial association, post-association refresh, or
+			// NIC-list failures still retain newly attempted FIPs for subsequent Delete cleanup.
+			if len(remainingToAssociate) > 0 {
+				pendingFIPs, _ = mergePendingInlineFIPs(pendingFIPs, extractPlannedInlineFIPs(remainingToAssociate))
+			}
+			resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+
+			if len(remainingToAssociate) > 0 {
 				tflog.Debug(ctx, "Associating floating IPs during update", map[string]interface{}{
-					"count": len(floatingIPsToAssociate),
+					"id":    serverID,
+					"count": len(remainingToAssociate),
 				})
-				resp.Diagnostics.Append(helper.AssociateFloatingIPsForServer(ctx, serverRes, floatingIPsToAssociate)...)
+				resp.Diagnostics.Append(helper.AssociateFloatingIPsForServer(ctx, serverRes, remainingToAssociate)...)
 				if resp.Diagnostics.HasError() {
 					return
 				}
 
-				// Refresh server state after floating IP association to get updated NIC information
-				serverRes, err = vpsClient.Servers().Get(ctx, serverRes.Server.ID)
-				if err != nil {
+				for _, att := range remainingToAssociate {
+					nid := att.NetworkID.ValueString()
+					fipID := att.FloatingIPID.ValueString()
+					confirmedOrAssociatedFIPs[nid] = fipID
+					if addr := knownFIPAddress[fipID]; addr != "" {
+						confirmedFIPAddress[nid] = addr
+					}
+				}
+
+				// Refresh server state after floating IP association to get updated NIC information.
+				refreshedRes, refreshErr := vpsClient.Servers().Get(ctx, serverID)
+				if refreshErr != nil || !isValidServerResponse(refreshedRes, serverID) {
+					errMsg := ""
+					if refreshErr != nil {
+						errMsg = refreshErr.Error()
+					} else {
+						errMsg = fmt.Sprintf("API returned an empty or mismatched server response for server %s", serverID)
+					}
 					resp.Diagnostics.AddError(
 						"Failed to refresh server after floating IP association",
-						fmt.Sprintf("Could not retrieve updated server state: %s", err.Error()),
+						fmt.Sprintf("Could not retrieve updated server state: %s", errMsg),
 					)
 					return
 				}
+				serverRes = refreshedRes
 			}
 		}
 
@@ -1517,6 +2771,66 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 				fmt.Sprintf("Server updated but unable to list server NICs: %s", err),
 			)
 			return
+		}
+
+		// Verify no NIC slated for removal is still attached (catches transiently missing
+		// NICs omitted from the initial NIC list that reappeared on the final list).
+		if len(deletedNetworks) > 0 {
+			for _, nic := range nics {
+				if _, shouldBeDeleted := deletedNetworks[nic.NetworkID]; shouldBeDeleted {
+					resp.Diagnostics.AddError(
+						"Update Error",
+						fmt.Sprintf("NIC %s for removed network %s is still attached to server %s after update", nic.ID, nic.NetworkID, serverID),
+					)
+					return
+				}
+			}
+		}
+
+		// Now that every network in missingDeleteNetworks is confirmed absent in the final
+		// NIC list as well, finalize its deferred private-state candidate cleanup.
+		if len(missingDeleteNetworks) > 0 {
+			sortedMissing := make([]string, 0, len(missingDeleteNetworks))
+			for networkID := range missingDeleteNetworks {
+				sortedMissing = append(sortedMissing, networkID)
+			}
+			sort.Strings(sortedMissing)
+			for _, networkID := range sortedMissing {
+				if disassocIDs := dedupeSortedStrings(deferredDisassociatedOnDeleted[networkID]); len(disassocIDs) > 0 {
+					for _, fipID := range disassocIDs {
+						keepNet := ""
+						if plannedNet, ok := plannedNetworkByFIP[fipID]; ok && confirmedOrAssociatedFIPs[plannedNet] == fipID {
+							keepNet = plannedNet
+						}
+						for netID := range pendingFIPs {
+							if netID == keepNet {
+								continue
+							}
+							pendingFIPs = removePendingInlineFIPFromNetwork(pendingFIPs, netID, fipID)
+						}
+					}
+				}
+				var removedForNet []string
+				if stateFIP, ok := stateFIPsByNetwork[networkID]; ok && stateFIP != "" {
+					if _, wantedElsewhere := plannedNetworkByFIP[stateFIP]; !wantedElsewhere {
+						removedForNet = append(removedForNet, stateFIP)
+					}
+				}
+				for _, candFIP := range pendingFIPs[networkID] {
+					if _, wantedElsewhere := plannedNetworkByFIP[candFIP]; !wantedElsewhere {
+						removedForNet = append(removedForNet, candFIP)
+					}
+				}
+				delete(pendingFIPs, networkID)
+				if legacyIDs, hasLegacy := pendingFIPs[legacyPendingInlineFIPWildcardKey]; hasLegacy && len(removedForNet) > 0 {
+					filteredLegacy := removePendingInlineFIPIDs(map[string][]string{legacyPendingInlineFIPWildcardKey: legacyIDs}, removedForNet)
+					if kept, ok := filteredLegacy[legacyPendingInlineFIPWildcardKey]; ok {
+						pendingFIPs[legacyPendingInlineFIPWildcardKey] = kept
+					} else {
+						delete(pendingFIPs, legacyPendingInlineFIPWildcardKey)
+					}
+				}
+			}
 		}
 
 		// Map updated server state using fetched NICs.
@@ -1581,7 +2895,77 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 
 				floatingIPID := types.StringNull()
 				floatingIPAddress := types.StringNull()
-				if nic.FloatingIP != nil {
+				planFIPID := ""
+				if !p.FloatingIPID.IsNull() && !p.FloatingIPID.IsUnknown() {
+					planFIPID = p.FloatingIPID.ValueString()
+				}
+
+				if planFIPID == "" {
+					if nic.FloatingIP != nil {
+						if _, wasDisassociated := disassociatedFIPSet[nic.FloatingIP.ID]; !wasDisassociated {
+							floatingIPID = types.StringValue(nic.FloatingIP.ID)
+							floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
+						}
+					}
+				} else if nic.FloatingIP != nil && nic.FloatingIP.ID == planFIPID {
+					floatingIPID = types.StringValue(nic.FloatingIP.ID)
+					floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
+				} else if confirmedFIPID, ok := confirmedOrAssociatedFIPs[nid]; ok && confirmedFIPID == planFIPID {
+					// Reconcile delayed nil or stale pre-swap non-nil NIC observations with the
+					// confirmed/associated operation result.
+					floatingIPID = p.FloatingIPID
+					if addr := confirmedFIPAddress[nid]; addr != "" {
+						floatingIPAddress = types.StringValue(addr)
+					} else if addr := knownFIPAddress[planFIPID]; addr != "" {
+						floatingIPAddress = types.StringValue(addr)
+					}
+				} else if stateFIPsByNetwork[nid] == planFIPID {
+					// Unchanged planned FIP whose final NIC read returned nil or a stale observation:
+					// verify authoritative ownership on the target NIC before returning state.
+					fip, getErr := vpsClient.FloatingIPs().Get(ctx, planFIPID)
+					if getErr != nil && !helper.IsNotFound(getErr) {
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Unable to verify unchanged floating IP %s on network %s for server %s after update: %s", planFIPID, nid, serverID, getErr),
+						)
+						return
+					}
+					if getErr == nil && !isValidFloatingIPResponse(fip, planFIPID) {
+						gotID := ""
+						if fip != nil {
+							gotID = fip.ID
+						}
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Unchanged floating IP %s returned empty or mismatched floating IP response (got id %q) on server %s after update", planFIPID, gotID, serverID),
+						)
+						return
+					}
+					confirmed, conflicted, otherNICNet := isFIPConfirmedOnNIC(fip, planFIPID, serverID, nid, nic, nics)
+					if conflicted {
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf(
+								"Unchanged floating IP %s on server %s has conflicting or different-NIC evidence for network %s (target NIC %q, floating IP port_id %q, other NIC network %q)",
+								planFIPID, serverID, nid, nic.ID, fip.PortID, otherNICNet,
+							),
+						)
+						return
+					}
+					if !confirmed {
+						resp.Diagnostics.AddError(
+							"Update Error",
+							fmt.Sprintf("Unchanged floating IP %s could not be confirmed on network %s (NIC %s) of server %s after update", planFIPID, nid, nic.ID, serverID),
+						)
+						return
+					}
+					floatingIPID = p.FloatingIPID
+					if fip.Address != "" {
+						floatingIPAddress = types.StringValue(fip.Address)
+					} else if addr := knownFIPAddress[planFIPID]; addr != "" {
+						floatingIPAddress = types.StringValue(addr)
+					}
+				} else if nic.FloatingIP != nil {
 					floatingIPID = types.StringValue(nic.FloatingIP.ID)
 					floatingIPAddress = types.StringValue(nic.FloatingIP.Address)
 				}
@@ -1610,6 +2994,8 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 			resp.Diagnostics.Append(saveDefaultSecurityGroupIDs(ctx, resp.Private, nextDefaults)...)
 		}
 
+		resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+
 		// Preserve user-provided values that aren't returned by API
 		newState.UserData = plan.UserData
 		newState.Password = plan.Password
@@ -1622,8 +3008,12 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 
 		resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 	} else {
-		// No supported changes detected - but still need to update runtime-only config from plan
+		// No supported changes detected - preserve pending_inline_fip_ids and update runtime-only config.
 		tflog.Debug(ctx, "No updatable fields changed")
+
+		if pendingSeededFromPrior {
+			resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, pendingFIPs)...)
+		}
 
 		// Even though no API calls are needed, we still need to update runtime-only attributes
 		// in state to match the plan (these don't trigger actual server updates)
@@ -1653,6 +3043,13 @@ func (r *ServerResource) ImportState(ctx context.Context, req resource.ImportSta
 		)
 		return
 	}
+	if !isValidServerResponse(serverRes, serverID) {
+		resp.Diagnostics.AddError(
+			"Import Error",
+			fmt.Sprintf("Server %s returned empty or mismatched server response", serverID),
+		)
+		return
+	}
 
 	// Fetch NICs explicitly and fail import if NIC retrieval fails.
 	nics, err := serverRes.NICs().List(ctx)
@@ -1667,6 +3064,18 @@ func (r *ServerResource) ImportState(ctx context.Context, req resource.ImportSta
 	// Build state from server response
 	state, diags := helper.MapServerWithNICsToState(ctx, serverRes, nics)
 	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Seed pending_inline_fip_ids from observed attached floating IPs so subsequent
+	// delayed-visibility refreshes and deletes still know which FIPs to disassociate.
+	observedFIPs, fipDiags := extractStateInlineFIPs(ctx, state.NetworkAttachment)
+	resp.Diagnostics.Append(fipDiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(savePendingInlineFIPIDs(ctx, resp.Private, observedFIPs)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

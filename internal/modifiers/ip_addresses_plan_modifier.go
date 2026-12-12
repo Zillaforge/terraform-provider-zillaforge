@@ -80,13 +80,23 @@ func (m IPAddressesUnknownOnNetworkChangeModifier) PlanModifyList(ctx context.Co
 		return
 	}
 
-	// Check if any network_id changed
+	// Check if any network_id or floating_ip_id changed (either changes server PrivateIPs/PublicIPs)
 	for i := range planAttachments {
 		planNetworkID := planAttachments[i].Attributes()["network_id"]
 		stateNetworkID := stateAttachments[i].Attributes()["network_id"]
 
 		if !planNetworkID.Equal(stateNetworkID) {
 			tflog.Info(ctx, "network_id changed in network_attachment, marking ip_addresses as unknown", map[string]interface{}{
+				"index": i,
+			})
+			resp.PlanValue = types.ListUnknown(types.StringType)
+			return
+		}
+
+		planFloatingIPID := planAttachments[i].Attributes()["floating_ip_id"]
+		stateFloatingIPID := stateAttachments[i].Attributes()["floating_ip_id"]
+		if !planFloatingIPID.Equal(stateFloatingIPID) {
+			tflog.Info(ctx, "floating_ip_id changed in network_attachment, marking ip_addresses as unknown", map[string]interface{}{
 				"index": i,
 			})
 			resp.PlanValue = types.ListUnknown(types.StringType)

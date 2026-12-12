@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	floatingipmodels "github.com/Zillaforge/cloud-sdk/models/vps/floatingips"
 	servermodels "github.com/Zillaforge/cloud-sdk/models/vps/servers"
-	vpscore "github.com/Zillaforge/cloud-sdk/modules/vps/core"
 	serversdk "github.com/Zillaforge/cloud-sdk/modules/vps/servers"
 	resourcemodels "github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/model"
 
@@ -22,6 +22,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
+
+// ServerActivePollInterval controls the initial polling interval for WaitForServerActive.
+// Tests may override this value to avoid multi-second delays.
+var ServerActivePollInterval = 5 * time.Second
 
 // ServerDeletePollInterval controls how frequently WaitForServerDeleted polls server status.
 // Tests may override this value to avoid multi-second delays.
@@ -441,22 +445,99 @@ func BuildPlannedNetworkAttachments(ctx context.Context, planAttachments []resou
 	return listVal, diags
 }
 
-// WaitForServerActive waits for the server to reach "active" using the SDK-provided waiter helper.
+// WaitForServerActive polls the server until it reaches ACTIVE status (validating
+// server identity on every poll) and then performs a bounded final fetch under waitCtx
+// that must also match serverID and ACTIVE status.
 func WaitForServerActive(ctx context.Context, serversClient *serversdk.Client, serverID string, timeout time.Duration) (*serversdk.ServerResource, error) {
-	// Use context with timeout so the SDK waiter respects the configured duration.
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	if err := vpscore.WaitForServerStatus(waitCtx, vpscore.ServerWaiterConfig{
-		Client:       serversClient,
-		ServerID:     serverID,
-		TargetStatus: servermodels.ServerStatusActive,
-	}); err != nil {
+	if serversClient == nil {
+		return nil, fmt.Errorf("waiting for server to become active: server client is required")
+	}
+	if serverID == "" {
+		return nil, fmt.Errorf("waiting for server to become active: server ID is required")
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("waiting for server to become active: %w", err)
 	}
 
-	// After waiter completes, fetch the latest server resource
-	return serversClient.Get(ctx, serverID)
+	// Use context with timeout so polling and the post-wait final fetch respect the configured duration.
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	interval := ServerActivePollInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	const maxInterval = 30 * time.Second
+
+	pollOnce := func() (bool, error) {
+		res, err := serversClient.Get(waitCtx, serverID)
+		if err != nil {
+			return false, fmt.Errorf("waiting for server to become active: failed to get server status: %w", err)
+		}
+		if res == nil || res.Server == nil || res.Server.ID == "" || res.Server.ID != serverID {
+			gotID := ""
+			if res != nil && res.Server != nil {
+				gotID = res.Server.ID
+			}
+			return false, fmt.Errorf("waiting for server to become active: server %s returned empty or mismatched server response (got id %q)", serverID, gotID)
+		}
+
+		status := res.Server.Status
+		if strings.EqualFold(string(status), string(servermodels.ServerStatusActive)) {
+			return true, nil
+		}
+		if strings.EqualFold(string(status), string(servermodels.ServerStatusError)) {
+			return false, fmt.Errorf("waiting for server to become active: server %s entered ERROR state", serverID)
+		}
+		return false, nil
+	}
+
+	for {
+		done, err := pollOnce()
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			break
+		}
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("waiting for server to become active: %w", ctx.Err())
+		case <-waitCtx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("waiting for server to become active: %w", waitCtx.Err())
+		case <-timer.C:
+		}
+
+		next := time.Duration(float64(interval) * 1.2)
+		if next > maxInterval {
+			next = maxInterval
+		}
+		if next > interval {
+			interval = next
+		}
+	}
+
+	// After waiter completes, fetch the latest server resource using the bounded wait context
+	// and verify both identity and the ACTIVE state contract.
+	finalRes, err := serversClient.Get(waitCtx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	if finalRes == nil || finalRes.Server == nil || finalRes.Server.ID == "" || finalRes.Server.ID != serverID {
+		gotID := ""
+		if finalRes != nil && finalRes.Server != nil {
+			gotID = finalRes.Server.ID
+		}
+		return nil, fmt.Errorf("waiting for server to become active: final fetch for server %s returned empty or mismatched server response (got id %q)", serverID, gotID)
+	}
+	if !strings.EqualFold(string(finalRes.Server.Status), string(servermodels.ServerStatusActive)) {
+		return nil, fmt.Errorf("waiting for server to become active: final fetch for server %s returned status %s instead of ACTIVE", serverID, finalRes.Server.Status)
+	}
+	return finalRes, nil
 }
 
 // WaitForServerDeleted polls until the server returns a confirmed HTTP 404 or timeout expires.
@@ -764,6 +845,23 @@ func DisassociateFloatingIPsForServer(
 	targetServerID string,
 	floatingIPIDs []string,
 ) diag.Diagnostics {
+	return DisassociateFloatingIPsForServerPorts(ctx, floatingIPClient, targetServerID, floatingIPIDs, nil, nil)
+}
+
+// DisassociateFloatingIPsForServerPorts behaves like DisassociateFloatingIPsForServer and,
+// for any floating IP ID present with a non-empty port ID in expectedPortByFIP, additionally
+// verifies on the Get immediately preceding Disassociate that fip.PortID still matches that
+// expected source NIC port ID (or, when fip.PortID is empty and verifyEmptyPortSource is
+// provided, confirms via a fresh NIC check). Conflicting, moved, or ambiguous evidence
+// refuses disassociation with an error diagnostic and zero Disassociate calls.
+func DisassociateFloatingIPsForServerPorts(
+	ctx context.Context,
+	floatingIPClient FloatingIPDisassociateClient,
+	targetServerID string,
+	floatingIPIDs []string,
+	expectedPortByFIP map[string]string,
+	verifyEmptyPortSource func(ctx context.Context, floatingIPID, expectedPort string) (bool, error),
+) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	for _, floatingIPID := range floatingIPIDs {
@@ -789,20 +887,61 @@ func DisassociateFloatingIPsForServer(
 			continue
 		}
 
-		if fip == nil || fip.DeviceType != "server" || fip.DeviceID != targetServerID {
-			deviceType := ""
-			deviceID := ""
+		if fip == nil || fip.ID == "" || fip.ID != floatingIPID {
+			gotID := ""
 			if fip != nil {
-				deviceType = fip.DeviceType
-				deviceID = fip.DeviceID
+				gotID = fip.ID
 			}
+			diags.AddError(
+				"Failed to inspect floating IP before disassociation",
+				fmt.Sprintf("Floating IP %s returned empty or mismatched floating IP response (got id %q) for server %s", floatingIPID, gotID, targetServerID),
+			)
+			continue
+		}
+
+		if fip.DeviceType != "server" || fip.DeviceID != targetServerID {
 			tflog.Warn(ctx, "Floating IP is not attached to target server; skipping disassociation", map[string]interface{}{
 				"floating_ip_id":   floatingIPID,
 				"target_server_id": targetServerID,
-				"device_type":      deviceType,
-				"device_id":        deviceID,
+				"device_type":      fip.DeviceType,
+				"device_id":        fip.DeviceID,
 			})
 			continue
+		}
+
+		if expectedPort := expectedPortByFIP[floatingIPID]; expectedPort != "" {
+			if fip.PortID != "" {
+				if fip.PortID != expectedPort {
+					diags.AddError(
+						"Floating IP port changed before disassociation",
+						fmt.Sprintf("Floating IP %s on server %s is now attached to port %q instead of expected source port %q; refusing disassociation", floatingIPID, targetServerID, fip.PortID, expectedPort),
+					)
+					continue
+				}
+			} else {
+				if verifyEmptyPortSource == nil {
+					diags.AddError(
+						"Floating IP port changed before disassociation",
+						fmt.Sprintf("Floating IP %s on server %s omitted port_id instead of expected source port %q; refusing disassociation", floatingIPID, targetServerID, expectedPort),
+					)
+					continue
+				}
+				confirmed, verifyErr := verifyEmptyPortSource(ctx, floatingIPID, expectedPort)
+				if verifyErr != nil {
+					diags.AddError(
+						"Failed to verify floating IP source NIC before disassociation",
+						fmt.Sprintf("Could not verify source NIC %q for floating IP %s on server %s: %s", expectedPort, floatingIPID, targetServerID, verifyErr.Error()),
+					)
+					continue
+				}
+				if !confirmed {
+					diags.AddError(
+						"Floating IP port changed before disassociation",
+						fmt.Sprintf("Floating IP %s on server %s omitted port_id and fresh NIC inspection could not unambiguously confirm expected source port %q; refusing disassociation", floatingIPID, targetServerID, expectedPort),
+					)
+					continue
+				}
+			}
 		}
 
 		tflog.Debug(ctx, "Disassociating floating IP", map[string]interface{}{

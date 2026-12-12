@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -320,14 +322,66 @@ func (m *mockVPSAPI) handleServersLocked(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
-	// GET /servers/{id}/nics
-	if len(parts) == 3 && parts[2] == "nics" && r.Method == http.MethodGet {
+	// GET /servers/{id}/nics and POST /servers/{id}/nics
+	if len(parts) == 3 && parts[2] == "nics" {
 		id := parts[1]
 		if _, ok := m.servers[id]; !ok {
 			writeVPSNotFound(w, "server not found")
 			return
 		}
-		writeJSON(w, http.StatusOK, servermodels.ServerNICsListResponse{NICs: m.serverNICs[id]})
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, servermodels.ServerNICsListResponse{NICs: m.serverNICs[id]})
+			return
+		case http.MethodPost:
+			var req servermodels.ServerNICCreateRequest
+			if err := json.Unmarshal(body, &req); err != nil {
+				writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+				return
+			}
+			ip := req.FixedIP
+			if ip == "" {
+				ip = fmt.Sprintf("10.0.1.%d", 10+len(m.serverNICs[id]))
+			}
+			nic := &servermodels.ServerNIC{
+				ID:        m.nextUUID('b'),
+				MAC:       "fa:16:3e:00:00:02",
+				NetworkID: req.NetworkID,
+				Addresses: []string{ip},
+				SGIDs:     append([]string(nil), req.SGIDs...),
+			}
+			m.serverNICs[id] = append(m.serverNICs[id], nic)
+			if srv, ok := m.servers[id]; ok {
+				srv.PrivateIPs = append(srv.PrivateIPs, ip)
+			}
+			writeJSON(w, http.StatusCreated, nic)
+			return
+		}
+	}
+
+	// DELETE /servers/{id}/nics/{nicID}
+	if len(parts) == 4 && parts[2] == "nics" && r.Method == http.MethodDelete {
+		srvID := parts[1]
+		nicID := parts[3]
+		if _, ok := m.servers[srvID]; !ok {
+			writeVPSNotFound(w, "server not found")
+			return
+		}
+		kept := make([]*servermodels.ServerNIC, 0, len(m.serverNICs[srvID]))
+		found := false
+		for _, nic := range m.serverNICs[srvID] {
+			if nic.ID == nicID {
+				found = true
+				continue
+			}
+			kept = append(kept, nic)
+		}
+		if !found {
+			writeVPSNotFound(w, "nic not found")
+			return
+		}
+		m.serverNICs[srvID] = kept
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -585,13 +639,58 @@ func (m *mockVPSAPI) handleSecurityGroupsLocked(w http.ResponseWriter, r *http.R
 	writeVPSNotFound(w, "unsupported security group route")
 }
 
+type tfStateInstance struct {
+	IndexKey   interface{}            `json:"index_key,omitempty"`
+	Status     string                 `json:"status,omitempty"`
+	Attributes map[string]interface{} `json:"attributes"`
+	Private    string                 `json:"private,omitempty"`
+}
+
+func (inst tfStateInstance) decodePrivate(t *testing.T) map[string][]byte {
+	t.Helper()
+	out := make(map[string][]byte)
+	if inst.Private == "" {
+		return out
+	}
+	raw, err := base64.StdEncoding.DecodeString(inst.Private)
+	if err != nil {
+		t.Fatalf("base64 decode instance private: %v", err)
+	}
+	if len(raw) == 0 {
+		return out
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal instance private JSON %q: %v", string(raw), err)
+	}
+	return out
+}
+
+func (inst tfStateInstance) pendingInlineFIPs(t *testing.T) map[string][]string {
+	t.Helper()
+	priv := inst.decodePrivate(t)
+	raw, ok := priv["pending_inline_fip_ids"]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var m map[string][]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal pending_inline_fip_ids %q: %v", string(raw), err)
+	}
+	return m
+}
+
+func (inst tfStateInstance) hasDefaultSecurityGroupIDs(t *testing.T) bool {
+	t.Helper()
+	priv := inst.decodePrivate(t)
+	raw, ok := priv["default_security_group_ids"]
+	return ok && len(raw) > 0 && string(raw) != "null"
+}
+
 type tfStateFile struct {
 	Resources []struct {
-		Type      string `json:"type"`
-		Name      string `json:"name"`
-		Instances []struct {
-			Attributes map[string]interface{} `json:"attributes"`
-		} `json:"instances"`
+		Type      string            `json:"type"`
+		Name      string            `json:"name"`
+		Instances []tfStateInstance `json:"instances"`
 	} `json:"resources"`
 }
 
@@ -709,6 +808,44 @@ func (st tfStateFile) findAttrs(resType, resName string) map[string]interface{} 
 	for _, r := range st.Resources {
 		if r.Type == resType && r.Name == resName && len(r.Instances) > 0 {
 			return r.Instances[0].Attributes
+		}
+	}
+	return nil
+}
+
+func (st tfStateFile) findInstance(resType, resName string) *tfStateInstance {
+	for i := range st.Resources {
+		r := &st.Resources[i]
+		if r.Type == resType && r.Name == resName && len(r.Instances) > 0 {
+			inst := r.Instances[0]
+			return &inst
+		}
+	}
+	return nil
+}
+
+func (st tfStateFile) findInstances(resType, resName string) []tfStateInstance {
+	for _, r := range st.Resources {
+		if r.Type == resType && r.Name == resName {
+			return r.Instances
+		}
+	}
+	return nil
+}
+
+func (st tfStateFile) findInstanceByIndex(resType, resName string, idx int) *tfStateInstance {
+	for _, inst := range st.findInstances(resType, resName) {
+		switch k := inst.IndexKey.(type) {
+		case float64:
+			if int(k) == idx {
+				cp := inst
+				return &cp
+			}
+		case int:
+			if k == idx {
+				cp := inst
+				return &cp
+			}
 		}
 	}
 	return nil
@@ -941,11 +1078,20 @@ resource "zillaforge_server" "srv" {
 		}
 	})
 
-	t.Run("NICs().List returning 404 removes server from state", func(t *testing.T) {
-		api := newMockVPSAPI(t)
-		tf := newTerraformCLI(t, api.server.URL)
+	t.Run("L4 NICs().List 404 follow-up Servers().Get outcomes across normal and tainted fixtures", func(t *testing.T) {
+		fixtures := []struct {
+			name    string
+			tainted bool
+		}{
+			{name: "normal_active_server", tainted: false},
+			{name: "failed_create_tainted_server", tainted: true},
+		}
 
-		tf.writeMainTF(fmt.Sprintf(`
+		setupServerFixture := func(t *testing.T, tainted bool) (*mockVPSAPI, *terraformCLI, string) {
+			t.Helper()
+			api := newMockVPSAPI(t)
+			tf := newTerraformCLI(t, api.server.URL)
+			tf.writeMainTF(fmt.Sprintf(`
 resource "zillaforge_server" "srv" {
   name      = "p2-nic404-srv"
   flavor_id = %q
@@ -958,20 +1104,175 @@ resource "zillaforge_server" "srv" {
 }
 `, testFlavorID, testImageID, testNetworkID, testSGID))
 
-		tf.mustRun("apply", "-auto-approve")
-		srvID, _ := tf.readState().findAttrs("zillaforge_server", "srv")["id"].(string)
-
-		api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
-			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
-				writeVPSNotFound(w, "server vanished before NIC list")
-				return true
+			if !tainted {
+				tf.mustRun("apply", "-auto-approve")
+			} else {
+				api.mu.Lock()
+				api.createStatus = servermodels.ServerStatusBuild
+				api.mu.Unlock()
+				api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+						api.mu.Lock()
+						for _, s := range api.servers {
+							s.Status = servermodels.ServerStatusError
+						}
+						api.mu.Unlock()
+					}
+					return false
+				})
+				code, out := tf.run("apply", "-auto-approve")
+				if code == 0 {
+					t.Fatalf("expected tainted apply failure, succeeded:\n%s", out)
+				}
+				api.setOverride(nil)
 			}
-			return false
-		})
 
-		tf.mustRun("apply", "-refresh-only", "-auto-approve")
-		if got := tf.readState().resourceCount(); got != 0 {
-			t.Fatalf("expected server removed when NICs().List returns 404, got %d resources", got)
+			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			if inst == nil {
+				t.Fatal("expected server instance in state")
+			}
+			if tainted && inst.Status != "tainted" {
+				t.Fatalf("expected tainted instance status, got %q", inst.Status)
+			}
+			if !tainted && inst.Status == "tainted" {
+				t.Fatal("expected normal (non-tainted) instance")
+			}
+			srvID, _ := inst.Attributes["id"].(string)
+			if srvID == "" {
+				t.Fatal("expected non-empty server id in state")
+			}
+			return api, tf, srvID
+		}
+
+		for _, fx := range fixtures {
+			t.Run(fx.name, func(t *testing.T) {
+				t.Run("follow-up 404 removes server from state", func(t *testing.T) {
+					api, tf, srvID := setupServerFixture(t, fx.tainted)
+					var getCalls atomic.Int32
+					api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+						if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID) {
+							if getCalls.Add(1) >= 2 {
+								writeVPSNotFound(w, "server vanished before follow-up get")
+								return true
+							}
+						}
+						if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
+							writeVPSNotFound(w, "nics 404")
+							return true
+						}
+						return false
+					})
+
+					tf.mustRun("apply", "-refresh-only", "-auto-approve")
+					if got := tf.readState().resourceCount(); got != 0 {
+						t.Fatalf("expected server removed after follow-up 404, got %d resources", got)
+					}
+				})
+
+				t.Run("follow-up 200 DELETED removes server from state", func(t *testing.T) {
+					api, tf, srvID := setupServerFixture(t, fx.tainted)
+					var getCalls atomic.Int32
+					api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+						if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID) {
+							if getCalls.Add(1) >= 2 {
+								api.mu.Lock()
+								if s, ok := api.servers[srvID]; ok {
+									s.Status = servermodels.ServerStatusDeleted
+								}
+								api.mu.Unlock()
+							}
+						}
+						if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
+							writeVPSNotFound(w, "nics 404")
+							return true
+						}
+						return false
+					})
+
+					tf.mustRun("apply", "-refresh-only", "-auto-approve")
+					if got := tf.readState().resourceCount(); got != 0 {
+						t.Fatalf("expected server removed after follow-up DELETED, got %d resources", got)
+					}
+				})
+
+				t.Run("follow-up 200 alive retains server and allows clean destroy to VPS 404", func(t *testing.T) {
+					api, tf, srvID := setupServerFixture(t, fx.tainted)
+					api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+						if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
+							writeVPSNotFound(w, "nics 404 while server alive")
+							return true
+						}
+						return false
+					})
+
+					tf.mustRun("apply", "-refresh-only", "-auto-approve")
+					afterRefresh := tf.readState()
+					attrs := afterRefresh.findAttrs("zillaforge_server", "srv")
+					if attrs == nil {
+						t.Fatal("expected alive server to remain in state on NICs 404")
+					}
+					if nics, ok := attrs["network_attachment"].([]interface{}); !ok || len(nics) != 1 {
+						t.Fatalf("expected prior network_attachment preserved, got %#v", attrs["network_attachment"])
+					}
+
+					// Destroy while NICs().List still returns 404 must invoke Delete and reach VPS 404.
+					tf.mustRun("destroy", "-auto-approve")
+					if got := tf.readState().resourceCount(); got != 0 {
+						t.Fatalf("expected empty state after destroy, got %d resources", got)
+					}
+					if got := api.countRequests(http.MethodDelete, "/servers/"+srvID); got != 1 {
+						t.Fatalf("expected 1 DELETE /servers/%s call, got %d", srvID, got)
+					}
+					api.mu.Lock()
+					_, stillExists := api.servers[srvID]
+					api.mu.Unlock()
+					if stillExists {
+						t.Fatal("expected server to be deleted from VPS (404)")
+					}
+				})
+
+				for _, statusCase := range []struct {
+					name   string
+					status int
+				}{
+					{name: "persistent_401", status: http.StatusUnauthorized},
+					{name: "persistent_503", status: http.StatusServiceUnavailable},
+				} {
+					t.Run("follow-up "+statusCase.name+" returns Read Error without removing state on refresh-only and destroy", func(t *testing.T) {
+						api, tf, srvID := setupServerFixture(t, fx.tainted)
+						var sawNIC404 atomic.Bool
+						api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+							if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
+								sawNIC404.Store(true)
+								writeVPSNotFound(w, "nics 404")
+								return true
+							}
+							if sawNIC404.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID) {
+								writeVPSError(w, statusCase.status, 0, "follow-up get failed")
+								return true
+							}
+							return false
+						})
+
+						code, out := tf.run("apply", "-refresh-only", "-auto-approve")
+						if code == 0 || !strings.Contains(out, "Read Error") {
+							t.Fatalf("expected Read Error on refresh-only (code=%d):\n%s", code, out)
+						}
+						if tf.readState().findAttrs("zillaforge_server", "srv") == nil {
+							t.Fatal("expected server state preserved after refresh-only Read Error")
+						}
+
+						sawNIC404.Store(false)
+						code, out = tf.run("destroy", "-auto-approve")
+						if code == 0 || !strings.Contains(out, "Read Error") {
+							t.Fatalf("expected Read Error on destroy (code=%d):\n%s", code, out)
+						}
+						if tf.readState().findAttrs("zillaforge_server", "srv") == nil {
+							t.Fatal("expected server state preserved after destroy Read Error")
+						}
+					})
+				}
+			})
 		}
 	})
 }
@@ -2427,26 +2728,143 @@ resource "zillaforge_server" "async_err" {
   network_attachment {
     network_id         = %q
     primary            = true
-    security_group_ids = [%q]
+    security_group_ids = []
   }
 }
-`, testFlavorID, testImageID, testNetworkID, testSGID))
+`, testFlavorID, testImageID, testNetworkID))
 
-				code, _ := tf.run("apply", "-auto-approve")
+				code, out := tf.run("apply", "-auto-approve")
 				if code == 0 {
 					t.Fatalf("expected non-zero exit when post-create NICs().List returns %d", nicStatus)
 				}
-				attrs := tf.readState().findAttrs("zillaforge_server", "async_err")
-				if attrs == nil {
+				inst := tf.readState().findInstance("zillaforge_server", "async_err")
+				if inst == nil {
 					t.Fatalf("expected server ID persisted in state after post-create NIC HTTP %d", nicStatus)
 				}
-				if id, _ := attrs["id"].(string); id == "" {
+				if inst.Status != "tainted" {
+					t.Fatalf("expected tainted status in state, got %q", inst.Status)
+				}
+				srvID, _ := inst.Attributes["id"].(string)
+				if srvID == "" {
 					t.Fatal("expected non-empty server id in persisted partial state")
 				}
-				if nics, ok := attrs["network_attachment"].([]interface{}); !ok || len(nics) != 1 {
-					t.Fatalf("expected planned network_attachment persisted in partial state, got %#v", attrs["network_attachment"])
+				if !strings.Contains(out, srvID) {
+					t.Fatalf("expected apply error output to contain server ID %q:\n%s", srvID, out)
+				}
+				if nics, ok := inst.Attributes["network_attachment"].([]interface{}); !ok || len(nics) != 1 {
+					t.Fatalf("expected planned network_attachment persisted in partial state, got %#v", inst.Attributes["network_attachment"])
+				}
+				if !inst.hasDefaultSecurityGroupIDs(t) {
+					t.Fatalf("expected default_security_group_ids persisted in private state for security_group_ids = []")
+				}
+
+				// Recover mock API and verify clean terraform destroy reaches VPS 404.
+				api.setOverride(nil)
+				tf.mustRun("destroy", "-auto-approve")
+				if got := tf.readState().resourceCount(); got != 0 {
+					t.Fatalf("expected empty state after destroy, got %d resources", got)
+				}
+				api.mu.Lock()
+				_, stillExists := api.servers[srvID]
+				api.mu.Unlock()
+				if stillExists {
+					t.Fatalf("expected server %s deleted to VPS 404 after destroy", srvID)
 				}
 			})
+		}
+	})
+
+	t.Run("L7 synchronous wait_for_active=true NICs().List failure persists default SGs and pending inline FIPs and cleans up on destroy", func(t *testing.T) {
+		api := newMockVPSAPI(t)
+		api.mu.Lock()
+		fipID := api.nextUUID('c')
+		api.floatingIPs[fipID] = &floatingipmodels.FloatingIP{
+			ID:        fipID,
+			UUID:      fipID,
+			Name:      "l7-sync-fip",
+			Address:   "203.0.113.77",
+			ProjectID: testProjectID,
+			Status:    floatingipmodels.FloatingIPStatusDown,
+		}
+		api.mu.Unlock()
+
+		var nicListCalls atomic.Int32
+		api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/nics") {
+				// 1st call is inside AssociateFloatingIPsForServer; fail post-association NIC fetch.
+				if nicListCalls.Add(1) >= 2 {
+					writeVPSError(w, http.StatusServiceUnavailable, 0, "post-association nic list failed")
+					return true
+				}
+			}
+			return false
+		})
+
+		tf := newTerraformCLI(t, api.server.URL)
+		tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "sync_nic_err" {
+  name            = "sync-nic-err"
+  flavor_id       = %q
+  image_id        = %q
+  wait_for_active = true
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = []
+    floating_ip_id     = %q
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, fipID))
+
+		code, out := tf.run("apply", "-auto-approve")
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on synchronous NICs().List failure:\n%s", out)
+		}
+		inst := tf.readState().findInstance("zillaforge_server", "sync_nic_err")
+		if inst == nil {
+			t.Fatal("expected server persisted in state on synchronous NICs().List failure")
+		}
+		if inst.Status != "tainted" {
+			t.Fatalf("expected tainted status, got %q", inst.Status)
+		}
+		srvID, _ := inst.Attributes["id"].(string)
+		if srvID == "" {
+			t.Fatal("expected non-empty server ID")
+		}
+		if !strings.Contains(out, srvID) {
+			t.Fatalf("expected error output to contain server ID %q:\n%s", srvID, out)
+		}
+		if !inst.hasDefaultSecurityGroupIDs(t) {
+			t.Fatal("expected default_security_group_ids in private state")
+		}
+		if gotFIPs := inst.pendingInlineFIPs(t); !reflect.DeepEqual(gotFIPs, map[string][]string{testNetworkID: {fipID}}) {
+			t.Fatalf("pending_inline_fip_ids = %#v, want %s:[%s]", gotFIPs, testNetworkID, fipID)
+		}
+
+		// Recover mock API (even with delayed FloatingIP == nil on NICs) and verify destroy disassociates FIP and deletes server to VPS 404.
+		api.setOverride(nil)
+		api.mu.Lock()
+		for _, nic := range api.serverNICs[srvID] {
+			nic.FloatingIP = nil
+		}
+		api.mu.Unlock()
+
+		tf.mustRun("destroy", "-auto-approve")
+		if got := tf.readState().resourceCount(); got != 0 {
+			t.Fatalf("expected empty state after destroy, got %d resources", got)
+		}
+		if got := api.countRequests(http.MethodPost, "/floatingips/"+fipID+"/disassociate"); got != 1 {
+			t.Fatalf("expected inline FIP %s disassociated once during destroy, got %d", fipID, got)
+		}
+		api.mu.Lock()
+		_, stillExists := api.servers[srvID]
+		fipOwner := api.floatingIPs[fipID].DeviceID
+		api.mu.Unlock()
+		if stillExists {
+			t.Fatalf("expected server %s deleted to VPS 404", srvID)
+		}
+		if fipOwner != "" {
+			t.Fatalf("expected inline FIP detached after destroy, got DeviceID=%q", fipOwner)
 		}
 	})
 }
@@ -2508,4 +2926,1050 @@ resource "zillaforge_server" "wire" {
 	if got, _ := captured["boot_script"].(string); got != wantBoot {
 		t.Fatalf("captured boot_script = %q, want single-Base64 %q", got, wantBoot)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Failed server create state persistence & destroy-refresh cleanup (L1-L3, L5-L6, L8)
+// ---------------------------------------------------------------------------
+
+func TestDriftLoopback_FailedServerCreatePersistence(t *testing.T) {
+	t.Run("L1 single-server ERROR persists tainted state and destroys cleanly to VPS 404", func(t *testing.T) {
+		api := newMockVPSAPI(t)
+		api.createStatus = servermodels.ServerStatusBuild
+		api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+				api.mu.Lock()
+				for _, s := range api.servers {
+					s.Status = servermodels.ServerStatusError
+				}
+				api.mu.Unlock()
+			}
+			return false
+		})
+
+		tf := newTerraformCLI(t, api.server.URL)
+		tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l1-error-srv"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+
+		code, out := tf.run("apply", "-auto-approve")
+		if code == 0 {
+			t.Fatalf("expected apply to fail on server ERROR:\n%s", out)
+		}
+
+		inst := tf.readState().findInstance("zillaforge_server", "srv")
+		if inst == nil {
+			t.Fatal("expected failed server persisted in terraform.tfstate")
+		}
+		if inst.Status != "tainted" {
+			t.Fatalf("expected tainted instance status, got %q", inst.Status)
+		}
+		srvID, _ := inst.Attributes["id"].(string)
+		status, _ := inst.Attributes["status"].(string)
+		if srvID == "" || status != "ERROR" {
+			t.Fatalf("unexpected persisted state: id=%q status=%q", srvID, status)
+		}
+		if !strings.Contains(out, srvID) {
+			t.Fatalf("expected error output to include server ID %q:\n%s", srvID, out)
+		}
+
+		api.setOverride(nil)
+		tf.mustRun("destroy", "-auto-approve")
+		if got := tf.readState().resourceCount(); got != 0 {
+			t.Fatalf("expected empty state after destroy, got %d resources", got)
+		}
+		if got := api.countRequests(http.MethodDelete, "/servers/"+srvID); got != 1 {
+			t.Fatalf("expected 1 DELETE /servers/%s call, got %d", srvID, got)
+		}
+		api.mu.Lock()
+		_, stillExists := api.servers[srvID]
+		api.mu.Unlock()
+		if stillExists {
+			t.Fatalf("expected server %s deleted to VPS 404", srvID)
+		}
+	})
+
+	t.Run("L2 waiter timeout retains BUILD, stalled final Get respects timeouts.create, and polling error persists tainted state", func(t *testing.T) {
+		t.Run("waiter timeout retains BUILD without fabricating ERROR", func(t *testing.T) {
+			api := newMockVPSAPI(t)
+			api.createStatus = servermodels.ServerStatusBuild
+
+			tf := newTerraformCLI(t, api.server.URL)
+			tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l2-timeout-srv"
+  flavor_id = %q
+  image_id  = %q
+  timeouts {
+    create = "300ms"
+  }
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+
+			code, out := tf.run("apply", "-auto-approve")
+			if code == 0 {
+				t.Fatalf("expected apply to fail on create timeout:\n%s", out)
+			}
+			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			if inst == nil || inst.Status != "tainted" {
+				t.Fatalf("expected tainted instance persisted, got %+v", inst)
+			}
+			srvID, _ := inst.Attributes["id"].(string)
+			status, _ := inst.Attributes["status"].(string)
+			if srvID == "" || status != "BUILD" {
+				t.Fatalf("expected persisted id and BUILD status (never fabricated ERROR), got id=%q status=%q", srvID, status)
+			}
+
+			tf.mustRun("destroy", "-auto-approve")
+			if got := tf.readState().resourceCount(); got != 0 {
+				t.Fatalf("expected empty state after destroy, got %d", got)
+			}
+			api.mu.Lock()
+			_, stillExists := api.servers[srvID]
+			api.mu.Unlock()
+			if stillExists {
+				t.Fatalf("expected server %s deleted to VPS 404", srvID)
+			}
+		})
+
+		t.Run("stalled final Get after ACTIVE exceeds timeouts.create and persists tainted state", func(t *testing.T) {
+			api := newMockVPSAPI(t)
+			api.createStatus = servermodels.ServerStatusActive
+
+			var getCalls atomic.Int32
+			releaseStall := make(chan struct{})
+			defer close(releaseStall)
+
+			api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+					call := getCalls.Add(1)
+					if call == 2 {
+						// Stall the post-wait final Get until waitCtx cancels it.
+						select {
+						case <-r.Context().Done():
+						case <-releaseStall:
+						}
+						return true
+					}
+				}
+				return false
+			})
+
+			tf := newTerraformCLI(t, api.server.URL)
+			tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l2-stalled-final-get"
+  flavor_id = %q
+  image_id  = %q
+  timeouts {
+    create = "300ms"
+  }
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+
+			start := time.Now()
+			code, out := tf.run("apply", "-auto-approve")
+			elapsed := time.Since(start)
+			if code == 0 {
+				t.Fatalf("expected apply to fail when final Get stalls past timeouts.create:\n%s", out)
+			}
+			if elapsed > 10*time.Second {
+				t.Fatalf("stalled final Get took %v; expected bounded timeouts.create", elapsed)
+			}
+			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			if inst == nil || inst.Status != "tainted" {
+				t.Fatalf("expected tainted instance persisted after stalled final Get, got %+v", inst)
+			}
+			srvID, _ := inst.Attributes["id"].(string)
+			if srvID == "" {
+				t.Fatal("expected non-empty server id")
+			}
+
+			api.setOverride(nil)
+			tf.mustRun("destroy", "-auto-approve")
+			if got := tf.readState().resourceCount(); got != 0 {
+				t.Fatalf("expected empty state after destroy, got %d", got)
+			}
+		})
+
+		t.Run("polling error persists tainted state and destroys cleanly", func(t *testing.T) {
+			api := newMockVPSAPI(t)
+			api.createStatus = servermodels.ServerStatusBuild
+
+			var getCalls atomic.Int32
+			api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+					if getCalls.Add(1) == 1 {
+						writeVPSError(w, http.StatusForbidden, 0, "polling forbidden")
+						return true
+					}
+				}
+				return false
+			})
+
+			tf := newTerraformCLI(t, api.server.URL)
+			tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l2-poll-err"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+
+			code, out := tf.run("apply", "-auto-approve")
+			if code == 0 {
+				t.Fatalf("expected apply failure on polling 403:\n%s", out)
+			}
+			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			if inst == nil || inst.Status != "tainted" {
+				t.Fatalf("expected tainted instance on polling error, got %+v", inst)
+			}
+			srvID, _ := inst.Attributes["id"].(string)
+			if srvID == "" {
+				t.Fatal("expected non-empty server id")
+			}
+
+			api.setOverride(nil)
+			tf.mustRun("destroy", "-auto-approve")
+			if got := tf.readState().resourceCount(); got != 0 {
+				t.Fatalf("expected empty state after destroy, got %d", got)
+			}
+			api.mu.Lock()
+			_, stillExists := api.servers[srvID]
+			api.mu.Unlock()
+			if stillExists {
+				t.Fatalf("expected server %s deleted to VPS 404", srvID)
+			}
+		})
+	})
+
+	t.Run("L3 post-wait probe 404 omits persistence vs 503 falls back to createdServerRes", func(t *testing.T) {
+		t.Run("post-wait 404 omits state persistence", func(t *testing.T) {
+			api := newMockVPSAPI(t)
+			api.createStatus = servermodels.ServerStatusBuild
+
+			var getCalls atomic.Int32
+			api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+					call := getCalls.Add(1)
+					if call == 1 {
+						api.mu.Lock()
+						for _, s := range api.servers {
+							s.Status = servermodels.ServerStatusError
+						}
+						api.mu.Unlock()
+						return false
+					}
+					writeVPSNotFound(w, "vanished server")
+					return true
+				}
+				return false
+			})
+
+			tf := newTerraformCLI(t, api.server.URL)
+			tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l3-404-srv"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+
+			code, out := tf.run("apply", "-auto-approve")
+			if code == 0 {
+				t.Fatalf("expected apply error:\n%s", out)
+			}
+			if got := tf.readState().resourceCount(); got != 0 {
+				t.Fatalf("expected state persistence omitted on post-wait 404, got %d resources", got)
+			}
+			var createdID string
+			api.mu.Lock()
+			for id := range api.servers {
+				createdID = id
+			}
+			api.mu.Unlock()
+			if !strings.Contains(out, createdID) {
+				t.Fatalf("expected apply error output to contain created server ID %q:\n%s", createdID, out)
+			}
+		})
+
+		t.Run("post-wait 503 falls back to createdServerRes and destroys cleanly", func(t *testing.T) {
+			api := newMockVPSAPI(t)
+			api.createStatus = servermodels.ServerStatusBuild
+
+			var getCalls atomic.Int32
+			api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+					call := getCalls.Add(1)
+					if call == 1 {
+						api.mu.Lock()
+						for _, s := range api.servers {
+							s.Status = servermodels.ServerStatusError
+						}
+						api.mu.Unlock()
+						return false
+					}
+					writeVPSError(w, http.StatusServiceUnavailable, 0, "probe unavailable")
+					return true
+				}
+				return false
+			})
+
+			tf := newTerraformCLI(t, api.server.URL)
+			tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l3-503-srv"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+
+			code, out := tf.run("apply", "-auto-approve")
+			if code == 0 {
+				t.Fatalf("expected apply error:\n%s", out)
+			}
+			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			if inst == nil || inst.Status != "tainted" {
+				t.Fatalf("expected tainted fallback instance on probe 503, got %+v", inst)
+			}
+			srvID, _ := inst.Attributes["id"].(string)
+			status, _ := inst.Attributes["status"].(string)
+			if srvID == "" || status != "BUILD" {
+				t.Fatalf("expected fallback to createdServerRes (BUILD), got id=%q status=%q", srvID, status)
+			}
+
+			api.setOverride(nil)
+			tf.mustRun("destroy", "-auto-approve")
+			if got := tf.readState().resourceCount(); got != 0 {
+				t.Fatalf("expected empty state after destroy, got %d", got)
+			}
+			api.mu.Lock()
+			_, stillExists := api.servers[srvID]
+			api.mu.Unlock()
+			if stillExists {
+				t.Fatalf("expected server %s deleted to VPS 404", srvID)
+			}
+		})
+	})
+
+	t.Run("L5 inline FIP partial failure, delayed-visibility normal Update, and hidden-candidate removal", func(t *testing.T) {
+		for _, mode := range []string{"missing_incomplete_nics", "active_delayed_fip_nil"} {
+			t.Run("tainted multi-NIC partial FIP failure cleans up under "+mode, func(t *testing.T) {
+				api := newMockVPSAPI(t)
+				api.mu.Lock()
+				fip1 := api.nextUUID('c')
+				fip2 := api.nextUUID('c')
+				api.floatingIPs[fip1] = &floatingipmodels.FloatingIP{
+					ID: fip1, UUID: fip1, Address: "203.0.113.51", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+				}
+				api.floatingIPs[fip2] = &floatingipmodels.FloatingIP{
+					ID: fip2, UUID: fip2, Address: "203.0.113.52", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+				}
+				api.mu.Unlock()
+
+				var assocCount atomic.Int32
+				api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/floatingip") {
+						if assocCount.Add(1) == 2 {
+							writeVPSError(w, http.StatusConflict, 15000009, "second FIP failed")
+							return true
+						}
+					}
+					return false
+				})
+
+				tf := newTerraformCLI(t, api.server.URL)
+				tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l5-partial-fip"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+  network_attachment {
+    network_id         = %q
+    primary            = false
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID, fip1, testNetworkID2, testSGID, fip2))
+
+				code, out := tf.run("apply", "-auto-approve")
+				if code == 0 {
+					t.Fatalf("expected apply error on partial FIP association:\n%s", out)
+				}
+				inst := tf.readState().findInstance("zillaforge_server", "srv")
+				if inst == nil || inst.Status != "tainted" {
+					t.Fatalf("expected tainted instance, got %+v", inst)
+				}
+				srvID, _ := inst.Attributes["id"].(string)
+				wantPending := map[string][]string{
+					testNetworkID:  {fip1},
+					testNetworkID2: {fip2},
+				}
+				if got := inst.pendingInlineFIPs(t); !reflect.DeepEqual(got, wantPending) {
+					t.Fatalf("pending_inline_fip_ids = %#v, want %#v", got, wantPending)
+				}
+
+				api.setOverride(nil)
+				api.mu.Lock()
+				if mode == "missing_incomplete_nics" {
+					// Simulate incomplete NIC list (only 2nd NIC visible, 1st NIC with fip1 missing).
+					api.serverNICs[srvID] = api.serverNICs[srvID][1:]
+				} else {
+					// Simulate ACTIVE NICs with delayed FloatingIP == nil.
+					for _, nic := range api.serverNICs[srvID] {
+						nic.FloatingIP = nil
+					}
+				}
+				api.mu.Unlock()
+
+				tf.mustRun("destroy", "-auto-approve")
+				if got := tf.readState().resourceCount(); got != 0 {
+					t.Fatalf("expected empty state after destroy, got %d", got)
+				}
+				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 1 {
+					t.Fatalf("expected owned fip1 disassociated once during destroy, got %d", got)
+				}
+				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip2+"/disassociate"); got != 0 {
+					t.Fatalf("expected detached fip2 skipped during destroy, got %d", got)
+				}
+				api.mu.Lock()
+				_, stillExists := api.servers[srvID]
+				fip1Owner := api.floatingIPs[fip1].DeviceID
+				api.mu.Unlock()
+				if stillExists {
+					t.Fatalf("expected server %s deleted to VPS 404", srvID)
+				}
+				if fip1Owner != "" {
+					t.Fatalf("expected fip1 detached after destroy, got owner=%q", fip1Owner)
+				}
+			})
+		}
+
+		t.Run("normal non-tainted instance name-only Update under delayed FloatingIP==nil skips redundant Associate and protects external-server FIP on destroy", func(t *testing.T) {
+			api := newMockVPSAPI(t)
+			api.mu.Lock()
+			fip1 := api.nextUUID('c')
+			fip2 := api.nextUUID('c')
+			otherSrvID := api.nextUUID('a')
+			api.floatingIPs[fip1] = &floatingipmodels.FloatingIP{
+				ID: fip1, UUID: fip1, Address: "203.0.113.61", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+			}
+			api.floatingIPs[fip2] = &floatingipmodels.FloatingIP{
+				ID: fip2, UUID: fip2, Address: "203.0.113.62", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+			}
+			api.mu.Unlock()
+
+			tf := newTerraformCLI(t, api.server.URL)
+			renderHCL := func(name string) string {
+				return fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = %q
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+  network_attachment {
+    network_id         = %q
+    primary            = false
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+}
+`, name, testFlavorID, testImageID, testNetworkID, testSGID, fip1, testNetworkID2, testSGID, fip2)
+			}
+
+			tf.writeMainTF(renderHCL("l5-normal-srv"))
+			tf.mustRun("apply", "-auto-approve")
+
+			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			if inst == nil || inst.Status == "tainted" {
+				t.Fatalf("expected normal non-tainted instance, got %+v", inst)
+			}
+			srvID, _ := inst.Attributes["id"].(string)
+
+			// Enable delayed NIC visibility (FloatingIP == nil) while GET /floatingips/{id} retains
+			// matching non-empty PortID == targetNIC.ID, and reject any redundant Associate calls with 409.
+			api.mu.Lock()
+			for _, nic := range api.serverNICs[srvID] {
+				nic.FloatingIP = nil
+			}
+			api.mu.Unlock()
+
+			var redundantAssoc atomic.Int32
+			api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/floatingip") {
+					redundantAssoc.Add(1)
+					writeVPSError(w, http.StatusConflict, 15000009, "floating ip already associated")
+					return true
+				}
+				return false
+			})
+
+			tf.writeMainTF(renderHCL("l5-normal-srv-renamed"))
+			tf.mustRun("apply", "-auto-approve")
+
+			if redundantAssoc.Load() != 0 {
+				t.Fatalf("expected 0 redundant Associate calls during name-only Update, got %d", redundantAssoc.Load())
+			}
+			afterUpdate := tf.readState().findInstance("zillaforge_server", "srv")
+			if afterUpdate == nil {
+				t.Fatal("expected instance after update")
+			}
+			if gotID, _ := afterUpdate.Attributes["id"].(string); gotID != srvID {
+				t.Fatalf("expected in-place update keeping server ID %q, got %q", srvID, gotID)
+			}
+			if gotName, _ := afterUpdate.Attributes["name"].(string); gotName != "l5-normal-srv-renamed" {
+				t.Fatalf("name = %q, want l5-normal-srv-renamed", gotName)
+			}
+			wantPending := map[string][]string{
+				testNetworkID:  {fip1},
+				testNetworkID2: {fip2},
+			}
+			if got := afterUpdate.pendingInlineFIPs(t); !reflect.DeepEqual(got, wantPending) {
+				t.Fatalf("pending_inline_fip_ids = %#v, want %#v", got, wantPending)
+			}
+
+			// Reassign fip2 externally to another server before destroy; fip1 stays owned by srvID.
+			api.setOverride(nil)
+			api.mu.Lock()
+			api.floatingIPs[fip2].DeviceType = "server"
+			api.floatingIPs[fip2].DeviceID = otherSrvID
+			api.floatingIPs[fip2].PortID = api.nextUUID('b')
+			api.mu.Unlock()
+
+			tf.mustRun("destroy", "-auto-approve")
+			if got := tf.readState().resourceCount(); got != 0 {
+				t.Fatalf("expected empty state after destroy, got %d", got)
+			}
+			if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 1 {
+				t.Fatalf("expected fip1 disassociated once, got %d", got)
+			}
+			if got := api.countRequests(http.MethodPost, "/floatingips/"+fip2+"/disassociate"); got != 0 {
+				t.Fatalf("expected externally reassigned fip2 NOT disassociated, got %d", got)
+			}
+			api.mu.Lock()
+			if api.floatingIPs[fip2].DeviceID != otherSrvID {
+				t.Fatalf("expected fip2 still owned by %s, got %q", otherSrvID, api.floatingIPs[fip2].DeviceID)
+			}
+			_, stillExists := api.servers[srvID]
+			api.mu.Unlock()
+			if stillExists {
+				t.Fatalf("expected server %s deleted to VPS 404", srvID)
+			}
+		})
+
+		t.Run("real CLI hidden-candidate removal no-op preservation vs actionable reconciliation", func(t *testing.T) {
+			t.Run("no-op preservation then mutable edit triggers Update reconciliation", func(t *testing.T) {
+				api := newMockVPSAPI(t)
+				api.mu.Lock()
+				fip1 := api.nextUUID('c')
+				api.floatingIPs[fip1] = &floatingipmodels.FloatingIP{
+					ID: fip1, UUID: fip1, Address: "203.0.113.81", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+				}
+				api.mu.Unlock()
+
+				tf := newTerraformCLI(t, api.server.URL)
+				tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l5-hidden-rm"
+  flavor_id = %q
+  image_id  = %q
+  timeouts {
+    create = "10m"
+  }
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID, fip1))
+				tf.mustRun("apply", "-auto-approve")
+				srvID, _ := tf.readState().findAttrs("zillaforge_server", "srv")["id"].(string)
+
+				// Simulate delayed visibility: NIC FloatingIP == nil while fip1 stays attached to srvID.
+				api.mu.Lock()
+				for _, nic := range api.serverNICs[srvID] {
+					nic.FloatingIP = nil
+				}
+				api.mu.Unlock()
+
+				// Removing floating_ip_id alone (and changing ignored runtime-only wait_for_active + non-null timeouts)
+				// during delayed visibility produces a plan no-op and preserves pending_inline_fip_ids.
+				tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name            = "l5-hidden-rm"
+  flavor_id       = %q
+  image_id        = %q
+  wait_for_active = false
+  timeouts {
+    create = "15m"
+  }
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+				tf.mustRun("apply", "-auto-approve")
+
+				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 0 {
+					t.Fatalf("expected no-op plan (0 disassociates) when only floating_ip_id + runtime-only fields changed under delayed visibility, got %d", got)
+				}
+				inst := tf.readState().findInstance("zillaforge_server", "srv")
+				if got := inst.pendingInlineFIPs(t); !reflect.DeepEqual(got, map[string][]string{testNetworkID: {fip1}}) {
+					t.Fatalf("expected candidate preserved across no-op apply, got %#v", got)
+				}
+
+				// Now make a supported mutable edit (description) while still under delayed visibility:
+				// Terraform invokes Update, which reconciles and clears hidden fip1.
+				tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name        = "l5-hidden-rm"
+  description = "reconcile-hidden-fip"
+  flavor_id   = %q
+  image_id    = %q
+  timeouts {
+    create = "15m"
+  }
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+				tf.mustRun("apply", "-auto-approve")
+
+				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 1 {
+					t.Fatalf("expected mutable edit Update to disassociate hidden fip1 once, got %d", got)
+				}
+				afterReconcile := tf.readState().findInstance("zillaforge_server", "srv")
+				if got := afterReconcile.pendingInlineFIPs(t); len(got) != 0 {
+					t.Fatalf("expected hidden candidate cleared after reconciliation, got %#v", got)
+				}
+			})
+
+			t.Run("no-op preservation then visibility recovery triggers Update reconciliation", func(t *testing.T) {
+				api := newMockVPSAPI(t)
+				api.mu.Lock()
+				fip1 := api.nextUUID('c')
+				api.floatingIPs[fip1] = &floatingipmodels.FloatingIP{
+					ID: fip1, UUID: fip1, Address: "203.0.113.82", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+				}
+				api.mu.Unlock()
+
+				tf := newTerraformCLI(t, api.server.URL)
+				tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l5-hidden-vis"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID, fip1))
+				tf.mustRun("apply", "-auto-approve")
+				srvID, _ := tf.readState().findAttrs("zillaforge_server", "srv")["id"].(string)
+
+				// Hide NIC FloatingIP, remove floating_ip_id -> no-op preserves candidate.
+				api.mu.Lock()
+				api.serverNICs[srvID][0].FloatingIP = nil
+				api.mu.Unlock()
+
+				hclNoFIP := fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l5-hidden-vis"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID)
+				tf.writeMainTF(hclNoFIP)
+				tf.mustRun("apply", "-auto-approve")
+				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 0 {
+					t.Fatalf("expected 0 disassociates during delayed visibility no-op, got %d", got)
+				}
+
+				// Visibility recovers on VPS NIC -> next apply exposes diff and reconciles fip1!
+				api.mu.Lock()
+				fipCopy := *api.floatingIPs[fip1]
+				api.serverNICs[srvID][0].FloatingIP = &fipCopy
+				api.mu.Unlock()
+
+				tf.mustRun("apply", "-auto-approve")
+				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 1 {
+					t.Fatalf("expected visibility recovery apply to disassociate fip1 once, got %d", got)
+				}
+				afterReconcile := tf.readState().findInstance("zillaforge_server", "srv")
+				if got := afterReconcile.pendingInlineFIPs(t); len(got) != 0 {
+					t.Fatalf("expected candidate cleared after visibility recovery, got %#v", got)
+				}
+			})
+		})
+
+		t.Run("post-update stale non-nil and transient nil NIC observations reconcile without Terraform consistency errors", func(t *testing.T) {
+			t.Run("stale non-nil observation after A->B swap and B->null removal", func(t *testing.T) {
+				api := newMockVPSAPI(t)
+				api.mu.Lock()
+				fipA := api.nextUUID('c')
+				fipB := api.nextUUID('c')
+				api.floatingIPs[fipA] = &floatingipmodels.FloatingIP{
+					ID: fipA, UUID: fipA, Address: "203.0.113.101", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+				}
+				api.floatingIPs[fipB] = &floatingipmodels.FloatingIP{
+					ID: fipB, UUID: fipB, Address: "203.0.113.102", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+				}
+				api.mu.Unlock()
+
+				tf := newTerraformCLI(t, api.server.URL)
+				render := func(fipID string) string {
+					fipLine := ""
+					if fipID != "" {
+						fipLine = fmt.Sprintf("    floating_ip_id     = %q\n", fipID)
+					}
+					return fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l5-stale-nic"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+%s  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID, fipLine)
+				}
+
+				tf.writeMainTF(render(fipA))
+				tf.mustRun("apply", "-auto-approve")
+				srvID, _ := tf.readState().findAttrs("zillaforge_server", "srv")["id"].(string)
+
+				// Swap A -> B, while final NIC read still returns stale non-nil fipA.
+				var swapped atomic.Bool
+				api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/floatingip") {
+						swapped.Store(true)
+						return false
+					}
+					if swapped.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
+						api.mu.Lock()
+						nicCopy := *api.serverNICs[srvID][0]
+						staleA := *api.floatingIPs[fipA]
+						nicCopy.FloatingIP = &staleA
+						api.mu.Unlock()
+						writeJSON(w, http.StatusOK, servermodels.ServerNICsListResponse{NICs: []*servermodels.ServerNIC{&nicCopy}})
+						return true
+					}
+					return false
+				})
+
+				tf.writeMainTF(render(fipB))
+				tf.mustRun("apply", "-auto-approve")
+
+				afterSwap := tf.readState().findAttrs("zillaforge_server", "srv")
+				atts, _ := afterSwap["network_attachment"].([]interface{})
+				att0, _ := atts[0].(map[string]interface{})
+				if gotID, _ := att0["floating_ip_id"].(string); gotID != fipB {
+					t.Fatalf("after swap floating_ip_id = %q, want %q", gotID, fipB)
+				}
+				if gotAddr, _ := att0["floating_ip"].(string); gotAddr != "203.0.113.102" {
+					t.Fatalf("after swap floating_ip = %q, want 203.0.113.102", gotAddr)
+				}
+
+				// Remove B -> null, while final NIC read still returns stale non-nil fipB.
+				var removedB atomic.Bool
+				api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/floatingips/"+fipB+"/disassociate") {
+						removedB.Store(true)
+						return false
+					}
+					if removedB.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
+						api.mu.Lock()
+						nicCopy := *api.serverNICs[srvID][0]
+						staleB := *api.floatingIPs[fipB]
+						nicCopy.FloatingIP = &staleB
+						api.mu.Unlock()
+						writeJSON(w, http.StatusOK, servermodels.ServerNICsListResponse{NICs: []*servermodels.ServerNIC{&nicCopy}})
+						return true
+					}
+					return false
+				})
+
+				tf.writeMainTF(render(""))
+				tf.mustRun("apply", "-auto-approve")
+
+				afterRemove := tf.readState().findAttrs("zillaforge_server", "srv")
+				atts2, _ := afterRemove["network_attachment"].([]interface{})
+				att0After, _ := atts2[0].(map[string]interface{})
+				if att0After["floating_ip_id"] != nil {
+					t.Fatalf("after removal expected nil floating_ip_id, got %#v", att0After["floating_ip_id"])
+				}
+			})
+
+			t.Run("transient nil observation on final NIC read for unchanged FIP verifies via FloatingIPs.Get", func(t *testing.T) {
+				api := newMockVPSAPI(t)
+				api.mu.Lock()
+				fipA := api.nextUUID('c')
+				api.floatingIPs[fipA] = &floatingipmodels.FloatingIP{
+					ID: fipA, UUID: fipA, Address: "203.0.113.103", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+				}
+				api.mu.Unlock()
+
+				tf := newTerraformCLI(t, api.server.URL)
+				render := func(name string) string {
+					return fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = %q
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+}
+`, name, testFlavorID, testImageID, testNetworkID, testSGID, fipA)
+				}
+
+				tf.writeMainTF(render("l5-transient-nil"))
+				tf.mustRun("apply", "-auto-approve")
+				srvID, _ := tf.readState().findAttrs("zillaforge_server", "srv")["id"].(string)
+
+				// During refresh Read, NIC still reports fipA (so fipA is unchanged in plan vs state).
+				// After PUT /servers/{id} runs in Update, the final GET /nics transiently returns FloatingIP == nil.
+				var updated atomic.Bool
+				api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/servers/"+srvID) {
+						updated.Store(true)
+						return false
+					}
+					if updated.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/"+srvID+"/nics") {
+						api.mu.Lock()
+						nicCopy := *api.serverNICs[srvID][0]
+						nicCopy.FloatingIP = nil
+						api.mu.Unlock()
+						writeJSON(w, http.StatusOK, servermodels.ServerNICsListResponse{NICs: []*servermodels.ServerNIC{&nicCopy}})
+						return true
+					}
+					return false
+				})
+
+				tf.writeMainTF(render("l5-transient-nil-renamed"))
+				tf.mustRun("apply", "-auto-approve")
+
+				after := tf.readState().findAttrs("zillaforge_server", "srv")
+				if gotName, _ := after["name"].(string); gotName != "l5-transient-nil-renamed" {
+					t.Fatalf("name = %q, want l5-transient-nil-renamed", gotName)
+				}
+				atts, _ := after["network_attachment"].([]interface{})
+				att0, _ := atts[0].(map[string]interface{})
+				if gotID, _ := att0["floating_ip_id"].(string); gotID != fipA {
+					t.Fatalf("expected unchanged floating_ip_id %q preserved across transient nil NIC read, got %q", fipA, gotID)
+				}
+				if gotAddr, _ := att0["floating_ip"].(string); gotAddr != "203.0.113.103" {
+					t.Fatalf("expected unchanged floating_ip 203.0.113.103 preserved, got %q", gotAddr)
+				}
+			})
+		})
+	})
+
+	t.Run("L6 post-association Servers().Get failure persists tainted state and destroys cleanly to VPS 404", func(t *testing.T) {
+		api := newMockVPSAPI(t)
+		api.mu.Lock()
+		fip1 := api.nextUUID('c')
+		api.floatingIPs[fip1] = &floatingipmodels.FloatingIP{
+			ID: fip1, UUID: fip1, Address: "203.0.113.91", ProjectID: testProjectID, Status: floatingipmodels.FloatingIPStatusDown,
+		}
+		api.mu.Unlock()
+
+		var postAssoc atomic.Bool
+		api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/floatingip") {
+				postAssoc.Store(true)
+				return false
+			}
+			if postAssoc.Load() && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+				writeVPSError(w, http.StatusServiceUnavailable, 0, "post-association get failed")
+				return true
+			}
+			return false
+		})
+
+		tf := newTerraformCLI(t, api.server.URL)
+		tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  name      = "l6-refresh-err"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+    floating_ip_id     = %q
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID, fip1))
+
+		code, out := tf.run("apply", "-auto-approve")
+		if code == 0 {
+			t.Fatalf("expected apply error on post-association Servers().Get 503:\n%s", out)
+		}
+		inst := tf.readState().findInstance("zillaforge_server", "srv")
+		if inst == nil || inst.Status != "tainted" {
+			t.Fatalf("expected tainted instance, got %+v", inst)
+		}
+		srvID, _ := inst.Attributes["id"].(string)
+		if srvID == "" || !strings.Contains(out, srvID) {
+			t.Fatalf("expected server ID %q in state and error output:\n%s", srvID, out)
+		}
+		if got := inst.pendingInlineFIPs(t); !reflect.DeepEqual(got, map[string][]string{testNetworkID: {fip1}}) {
+			t.Fatalf("pending_inline_fip_ids = %#v", got)
+		}
+
+		api.setOverride(nil)
+		tf.mustRun("destroy", "-auto-approve")
+		if got := tf.readState().resourceCount(); got != 0 {
+			t.Fatalf("expected empty state after destroy, got %d", got)
+		}
+		if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 1 {
+			t.Fatalf("expected fip1 disassociated once during destroy, got %d", got)
+		}
+		api.mu.Lock()
+		_, stillExists := api.servers[srvID]
+		api.mu.Unlock()
+		if stillExists {
+			t.Fatalf("expected server %s deleted to VPS 404", srvID)
+		}
+	})
+
+	t.Run("L8 count=2 keeps instance 0 ACTIVE non-tainted and instance 1 ERROR tainted before both destroy cleanly", func(t *testing.T) {
+		api := newMockVPSAPI(t)
+		api.createStatus = servermodels.ServerStatusBuild
+		api.setOverride(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/servers/") && !strings.Contains(r.URL.Path, "/nics") {
+				api.mu.Lock()
+				for _, s := range api.servers {
+					if s.Name == "l8-srv-0" {
+						s.Status = servermodels.ServerStatusActive
+					} else if s.Name == "l8-srv-1" {
+						s.Status = servermodels.ServerStatusError
+					}
+				}
+				api.mu.Unlock()
+			}
+			return false
+		})
+
+		tf := newTerraformCLI(t, api.server.URL)
+		tf.writeMainTF(fmt.Sprintf(`
+resource "zillaforge_server" "srv" {
+  count     = 2
+  name      = "l8-srv-${count.index}"
+  flavor_id = %q
+  image_id  = %q
+  network_attachment {
+    network_id         = %q
+    primary            = true
+    security_group_ids = [%q]
+  }
+}
+`, testFlavorID, testImageID, testNetworkID, testSGID))
+
+		code, out := tf.run("apply", "-auto-approve")
+		if code == 0 {
+			t.Fatalf("expected count=2 apply to fail when instance 1 enters ERROR:\n%s", out)
+		}
+
+		st := tf.readState()
+		inst0 := st.findInstanceByIndex("zillaforge_server", "srv", 0)
+		inst1 := st.findInstanceByIndex("zillaforge_server", "srv", 1)
+		if inst0 == nil || inst1 == nil {
+			t.Fatalf("expected both count instances persisted in state, got inst0=%v inst1=%v", inst0, inst1)
+		}
+		if inst0.Status == "tainted" {
+			t.Fatalf("expected instance [0] normal non-tainted, got status=%q", inst0.Status)
+		}
+		if got, _ := inst0.Attributes["status"].(string); got != "ACTIVE" {
+			t.Fatalf("instance [0] status = %q, want ACTIVE", got)
+		}
+		if inst1.Status != "tainted" {
+			t.Fatalf("expected instance [1] tainted, got status=%q", inst1.Status)
+		}
+		if got, _ := inst1.Attributes["status"].(string); got != "ERROR" {
+			t.Fatalf("instance [1] status = %q, want ERROR", got)
+		}
+		srv0ID, _ := inst0.Attributes["id"].(string)
+		srv1ID, _ := inst1.Attributes["id"].(string)
+
+		api.setOverride(nil)
+		tf.mustRun("destroy", "-auto-approve")
+		if got := tf.readState().resourceCount(); got != 0 {
+			t.Fatalf("expected empty state after destroy, got %d", got)
+		}
+		api.mu.Lock()
+		_, exists0 := api.servers[srv0ID]
+		_, exists1 := api.servers[srv1ID]
+		api.mu.Unlock()
+		if exists0 || exists1 {
+			t.Fatalf("expected both servers deleted to VPS 404 (exists0=%v exists1=%v)", exists0, exists1)
+		}
+	})
 }

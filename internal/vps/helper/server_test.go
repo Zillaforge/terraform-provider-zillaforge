@@ -6,13 +6,16 @@ package helper
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -124,13 +127,35 @@ func TestDisassociateFloatingIPsForServer(t *testing.T) {
 			wantDisassocCallList: nil,
 		},
 		{
-			name:           "nil floating IP response skips disassociation",
+			name:           "nil floating IP response returns error without disassociating",
 			targetServerID: "srv-1",
 			fipIDs:         []string{"fip-nil"},
 			getFn: func(_ context.Context, _ string) (*floatingipmodels.FloatingIP, error) {
 				return nil, nil
 			},
-			wantErr:              false,
+			wantErr:              true,
+			wantGetCount:         1,
+			wantDisassocCallList: nil,
+		},
+		{
+			name:           "empty floating IP payload with empty ID returns error without disassociating",
+			targetServerID: "srv-1",
+			fipIDs:         []string{"fip-empty"},
+			getFn: func(_ context.Context, _ string) (*floatingipmodels.FloatingIP, error) {
+				return &floatingipmodels.FloatingIP{}, nil
+			},
+			wantErr:              true,
+			wantGetCount:         1,
+			wantDisassocCallList: nil,
+		},
+		{
+			name:           "mismatched floating IP ID claiming target server ownership returns error without disassociating",
+			targetServerID: "srv-1",
+			fipIDs:         []string{"fip-requested"},
+			getFn: func(_ context.Context, _ string) (*floatingipmodels.FloatingIP, error) {
+				return &floatingipmodels.FloatingIP{ID: "fip-different", DeviceType: "server", DeviceID: "srv-1"}, nil
+			},
+			wantErr:              true,
 			wantGetCount:         1,
 			wantDisassocCallList: nil,
 		},
@@ -195,6 +220,28 @@ func TestDisassociateFloatingIPsForServer(t *testing.T) {
 			wantGetCount:         1,
 			wantDisassocCallList: []string{"fip-500"},
 		},
+		{
+			name:           "mixed union batch disassociates only target-server owned FIPs in deterministic order",
+			targetServerID: "srv-1",
+			fipIDs:         []string{"fip-1-owned", "fip-2-404", "fip-3-detached", "fip-4-other", "fip-5-owned"},
+			getFn: func(_ context.Context, id string) (*floatingipmodels.FloatingIP, error) {
+				switch id {
+				case "fip-1-owned", "fip-5-owned":
+					return &floatingipmodels.FloatingIP{ID: id, DeviceType: "server", DeviceID: "srv-1"}, nil
+				case "fip-2-404":
+					return nil, cloudsdk.NewSDKError(http.StatusNotFound, 15000001, "not found", nil, nil)
+				case "fip-3-detached":
+					return &floatingipmodels.FloatingIP{ID: id, DeviceType: "", DeviceID: ""}, nil
+				case "fip-4-other":
+					return &floatingipmodels.FloatingIP{ID: id, DeviceType: "server", DeviceID: "srv-other"}, nil
+				default:
+					return nil, nil
+				}
+			},
+			wantErr:              false,
+			wantGetCount:         5,
+			wantDisassocCallList: []string{"fip-1-owned", "fip-5-owned"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -221,6 +268,71 @@ func TestDisassociateFloatingIPsForServer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDisassociateFloatingIPsForServerPorts(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("matching expected source port disassociates", func(t *testing.T) {
+		client := &stubFloatingIPClient{
+			getFn: func(_ context.Context, id string) (*floatingipmodels.FloatingIP, error) {
+				return &floatingipmodels.FloatingIP{ID: id, DeviceType: "server", DeviceID: "srv-1", PortID: "nic-a"}, nil
+			},
+		}
+		diags := DisassociateFloatingIPsForServerPorts(ctx, client, "srv-1", []string{"fip-1"}, map[string]string{"fip-1": "nic-a"}, nil)
+		if diags.HasError() {
+			t.Fatalf("unexpected error: %v", diags)
+		}
+		if len(client.disassociateCalls) != 1 || client.disassociateCalls[0] != "fip-1" {
+			t.Fatalf("Disassociate calls = %v, want [fip-1]", client.disassociateCalls)
+		}
+	})
+
+	t.Run("changed or unverified empty port refuses disassociation and returns error", func(t *testing.T) {
+		for _, portID := range []string{"nic-b", ""} {
+			client := &stubFloatingIPClient{
+				getFn: func(_ context.Context, id string) (*floatingipmodels.FloatingIP, error) {
+					return &floatingipmodels.FloatingIP{ID: id, DeviceType: "server", DeviceID: "srv-1", PortID: portID}, nil
+				},
+			}
+			diags := DisassociateFloatingIPsForServerPorts(ctx, client, "srv-1", []string{"fip-1"}, map[string]string{"fip-1": "nic-a"}, nil)
+			if !diags.HasError() {
+				t.Fatalf("expected error when PortID=%q != expected nic-a", portID)
+			}
+			if len(client.disassociateCalls) != 0 {
+				t.Fatalf("expected 0 disassociate calls when PortID=%q, got %v", portID, client.disassociateCalls)
+			}
+		}
+	})
+
+	t.Run("empty port verified by fresh NIC check disassociates; unconfirmed or errored verifier refuses", func(t *testing.T) {
+		client := &stubFloatingIPClient{
+			getFn: func(_ context.Context, id string) (*floatingipmodels.FloatingIP, error) {
+				return &floatingipmodels.FloatingIP{ID: id, DeviceType: "server", DeviceID: "srv-1", PortID: ""}, nil
+			},
+		}
+		diags := DisassociateFloatingIPsForServerPorts(ctx, client, "srv-1", []string{"fip-1"}, map[string]string{"fip-1": "nic-a"}, func(_ context.Context, fipID, port string) (bool, error) {
+			return fipID == "fip-1" && port == "nic-a", nil
+		})
+		if diags.HasError() {
+			t.Fatalf("expected verified empty-port disassociation to succeed, got %v", diags)
+		}
+		if len(client.disassociateCalls) != 1 || client.disassociateCalls[0] != "fip-1" {
+			t.Fatalf("Disassociate calls = %v, want [fip-1]", client.disassociateCalls)
+		}
+
+		client2 := &stubFloatingIPClient{
+			getFn: func(_ context.Context, id string) (*floatingipmodels.FloatingIP, error) {
+				return &floatingipmodels.FloatingIP{ID: id, DeviceType: "server", DeviceID: "srv-1", PortID: ""}, nil
+			},
+		}
+		diags2 := DisassociateFloatingIPsForServerPorts(ctx, client2, "srv-1", []string{"fip-1"}, map[string]string{"fip-1": "nic-a"}, func(_ context.Context, _, _ string) (bool, error) {
+			return false, nil
+		})
+		if !diags2.HasError() || len(client2.disassociateCalls) != 0 {
+			t.Fatalf("expected refusal when fresh NIC verifier returns false (err=%v calls=%v)", diags2.HasError(), client2.disassociateCalls)
+		}
+	})
 }
 
 func TestDisassociateFloatingIPsForServer_NonAtomicInterleaving(t *testing.T) {
@@ -747,4 +859,217 @@ func TestBuildServerCreateRequest_WireContract(t *testing.T) {
 	if len(req.NICs) != 1 || req.NICs[0].NetworkID != "net-1" || req.NICs[0].FixedIP != "10.0.0.15" || len(req.NICs[0].SGIDs) != 1 || req.NICs[0].SGIDs[0] != "sg-1" {
 		t.Fatalf("unexpected NICs: %+v", req.NICs)
 	}
+}
+
+func TestWaitForServerActive(t *testing.T) {
+	const (
+		projectID = "11111111-1111-4111-8111-111111111111"
+		serverID  = "aaaa0000-0000-4000-8000-000000000001"
+	)
+
+	t.Run("final Get after ACTIVE respects timeout via waitCtx", func(t *testing.T) {
+		var getCalls atomic.Int32
+		finalGetStarted := make(chan struct{})
+		finalGetCanceled := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		defer close(releaseHandler)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet && r.URL.Path == "/iam/api/v1/project/"+projectID {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"projectId":   projectID,
+					"displayName": "test-project",
+				})
+				return
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/vps/api/v1/project/"+projectID+"/servers/"+serverID {
+				call := getCalls.Add(1)
+				if call == 1 {
+					// Status polling observes ACTIVE immediately.
+					_ = json.NewEncoder(w).Encode(&servermodels.Server{
+						ID:     serverID,
+						Name:   "test-vm",
+						Status: servermodels.ServerStatusActive,
+					})
+					return
+				}
+				// Post-wait final Get stalls until canceled by waitCtx (or test teardown).
+				if call == 2 {
+					close(finalGetStarted)
+				}
+				select {
+				case <-r.Context().Done():
+					if call == 2 {
+						close(finalGetCanceled)
+					}
+				case <-releaseHandler:
+				}
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		sdkClient, err := cloudsdk.NewWithIdentityURL(srv.URL, srv.URL, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl")
+		if err != nil {
+			t.Fatalf("failed to create sdk client: %v", err)
+		}
+		projectClient, err := sdkClient.Project(t.Context(), projectID)
+		if err != nil {
+			t.Fatalf("failed to get project client: %v", err)
+		}
+
+		// Use a parent context with a much longer deadline than WaitForServerActive's timeout
+		// so that passing unbounded ctx to the final Get would hang well past 150ms.
+		parentCtx, parentCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer parentCancel()
+
+		start := time.Now()
+		res, err := WaitForServerActive(parentCtx, projectClient.VPS().Servers(), serverID, 150*time.Millisecond)
+		elapsed := time.Since(start)
+
+		if err == nil {
+			t.Fatalf("expected timeout error from stalled final Get, got res=%+v", res)
+		}
+		if res != nil {
+			t.Fatalf("expected nil ServerResource on final Get timeout, got %+v", res)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(strings.ToLower(err.Error()), "timeout") && !strings.Contains(strings.ToLower(err.Error()), "deadline") {
+			t.Fatalf("expected timeout/deadline error, got: %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("WaitForServerActive took %v; expected it to respect 150ms waitCtx timeout", elapsed)
+		}
+		if got := getCalls.Load(); got < 2 {
+			t.Fatalf("expected at least 2 GET calls (poll ACTIVE + stalled final Get), got %d", got)
+		}
+		select {
+		case <-finalGetStarted:
+		default:
+			t.Fatal("expected final Get request to be issued after waiter saw ACTIVE")
+		}
+		select {
+		case <-finalGetCanceled:
+		case <-time.After(1 * time.Second):
+			t.Fatal("expected stalled final Get request context to be canceled by waitCtx")
+		}
+		if parentCtx.Err() != nil {
+			t.Fatalf("parent context should still be live after waitCtx timeout, got %v", parentCtx.Err())
+		}
+	})
+
+	t.Run("mismatched ACTIVE poll followed by matching non-ACTIVE fetch is rejected", func(t *testing.T) {
+		var getCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet && r.URL.Path == "/iam/api/v1/project/"+projectID {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"projectId":   projectID,
+					"displayName": "test-project",
+				})
+				return
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/vps/api/v1/project/"+projectID+"/servers/"+serverID {
+				call := getCalls.Add(1)
+				if call == 1 {
+					// Mismatched server B claiming ACTIVE.
+					_ = json.NewEncoder(w).Encode(&servermodels.Server{
+						ID:     "bbbb0000-0000-4000-8000-000000000002",
+						Name:   "other-vm",
+						Status: servermodels.ServerStatusActive,
+					})
+					return
+				}
+				// Matching server A still BUILD.
+				_ = json.NewEncoder(w).Encode(&servermodels.Server{
+					ID:     serverID,
+					Name:   "test-vm",
+					Status: servermodels.ServerStatusBuild,
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		sdkClient, err := cloudsdk.NewWithIdentityURL(srv.URL, srv.URL, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl")
+		if err != nil {
+			t.Fatalf("failed to create sdk client: %v", err)
+		}
+		projectClient, err := sdkClient.Project(t.Context(), projectID)
+		if err != nil {
+			t.Fatalf("failed to get project client: %v", err)
+		}
+
+		res, err := WaitForServerActive(t.Context(), projectClient.VPS().Servers(), serverID, 2*time.Second)
+		if err == nil {
+			t.Fatalf("expected error on mismatched ACTIVE poll, got res=%+v", res)
+		}
+		if res != nil {
+			t.Fatalf("expected nil ServerResource on mismatched poll, got %+v", res)
+		}
+		if !strings.Contains(err.Error(), "mismatched") {
+			t.Fatalf("expected mismatched-ID error, got: %v", err)
+		}
+		if got := getCalls.Load(); got != 1 {
+			t.Fatalf("expected WaitForServerActive to fail immediately on poll 1 without trusting mismatched ACTIVE, got %d GET calls", got)
+		}
+	})
+
+	t.Run("matching ACTIVE poll followed by matching non-ACTIVE final fetch is rejected", func(t *testing.T) {
+		for _, finalStatus := range []servermodels.ServerStatus{servermodels.ServerStatusBuild, servermodels.ServerStatusError} {
+			t.Run(string(finalStatus), func(t *testing.T) {
+				var getCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodGet && r.URL.Path == "/iam/api/v1/project/"+projectID {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"projectId":   projectID,
+							"displayName": "test-project",
+						})
+						return
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/vps/api/v1/project/"+projectID+"/servers/"+serverID {
+						if getCalls.Add(1) == 1 {
+							_ = json.NewEncoder(w).Encode(&servermodels.Server{
+								ID:     serverID,
+								Name:   "test-vm",
+								Status: servermodels.ServerStatusActive,
+							})
+							return
+						}
+						_ = json.NewEncoder(w).Encode(&servermodels.Server{
+							ID:     serverID,
+							Name:   "test-vm",
+							Status: finalStatus,
+						})
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}))
+				defer srv.Close()
+
+				sdkClient, err := cloudsdk.NewWithIdentityURL(srv.URL, srv.URL, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl")
+				if err != nil {
+					t.Fatalf("failed to create sdk client: %v", err)
+				}
+				projectClient, err := sdkClient.Project(t.Context(), projectID)
+				if err != nil {
+					t.Fatalf("failed to get project client: %v", err)
+				}
+
+				res, err := WaitForServerActive(t.Context(), projectClient.VPS().Servers(), serverID, 2*time.Second)
+				if err == nil {
+					t.Fatalf("expected error when final fetch returned %s, got res=%+v", finalStatus, res)
+				}
+				if res != nil {
+					t.Fatalf("expected nil ServerResource, got %+v", res)
+				}
+				if !strings.Contains(err.Error(), string(finalStatus)) {
+					t.Fatalf("expected error mentioning %s, got: %v", finalStatus, err)
+				}
+			})
+		}
+	})
 }
