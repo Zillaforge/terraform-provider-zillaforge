@@ -423,6 +423,10 @@ resource "zillaforge_server" "test" {
 `
 
 // T042: Acceptance test - Create server with wait_for_active = false.
+// Post-apply refresh is expected to produce an empty (no-op) plan: computed fields may
+// refresh during BUILD/ACTIVE transitions while planned network_attachment state is preserved.
+// Live prerequisites: flavors[0], images[0], networks[0], and security_groups[0] must all exist,
+// remain stable across reads, and form a mutually compatible VM creation tuple.
 func TestAccServerResource_WaitForActiveFalse(t *testing.T) {
 	t.Parallel()
 	name := fmt.Sprintf("test-server-async-%d", time.Now().UnixNano()%100000)
@@ -434,18 +438,16 @@ func TestAccServerResource_WaitForActiveFalse(t *testing.T) {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					// Verify resource attributes
+					// Verify resource attributes.
 					resource.TestCheckResourceAttr("zillaforge_server.test", "name", name),
 					resource.TestCheckResourceAttr("zillaforge_server.test", "wait_for_active", "false"),
 					resource.TestCheckResourceAttrSet("zillaforge_server.test", "id"),
 					resource.TestCheckResourceAttrSet("zillaforge_server.test", "flavor_id"),
 					resource.TestCheckResourceAttrSet("zillaforge_server.test", "image_id"),
 					resource.TestCheckResourceAttrSet("zillaforge_server.test", "status"),
-					// Status may be "building" or "active" depending on API response speed
-					// We just verify it exists
+					// Status may be "BUILD" or "ACTIVE" depending on API response speed;
+					// post-apply refresh must remain a no-op plan (no ExpectNonEmptyPlan).
 				),
-				// Expect non-empty plan on refresh since server may still be provisioning
-				ExpectNonEmptyPlan: true,
 			},
 		},
 	})

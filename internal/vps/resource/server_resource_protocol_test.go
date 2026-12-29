@@ -1660,7 +1660,6 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 
 				srv := newConfiguredProtoServer(t, api.server.URL)
 				priorState := makeTwoNICPriorState(t, srvID, nil, nil)
-				priorPriv := makePendingPriv(t, map[string][]string{testNetworkID2: {testFIPID1}})
 
 				planSpec := protoServerSpec{
 					ID:             strPtr(srvID),
@@ -1688,7 +1687,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				}
 
 				// Note: put fip1 on net1 in priorPriv for conflict cases so disassociation doesn't detach it before association check.
-				priorPriv = makePendingPriv(t, map[string][]string{testNetworkID: {testFIPID1}})
+				priorPriv := makePendingPriv(t, map[string][]string{testNetworkID: {testFIPID1}})
 				resp := protoUpdateServer(t, srv, priorState, planSpec, priorPriv)
 				if !hasErrorDiag(resp.Diagnostics) {
 					t.Fatalf("expected Update Error for %s", tc.name)

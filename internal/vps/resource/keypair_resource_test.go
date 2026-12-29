@@ -5,10 +5,37 @@ package resource_test
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/provider"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+const (
+	// intraParagraphWS matches horizontal whitespace or at most one line break (LF or CRLF)
+	// with optional surrounding spaces/tabs, preventing matches from crossing blank lines.
+	intraParagraphWS = `(?:[ \t]+|[ \t]*\r?\n[ \t]*)`
+
+	// intraParagraphGap matches arbitrary text within a single wrapped paragraph without
+	// crossing empty or whitespace-only blank lines, while allowing the next required token
+	// to begin at the start of a wrapped continuation line.
+	intraParagraphGap = `[^\r\n]*(?:\r?\n[ \t]*[^\r\n \t][^\r\n]*)*(?:\r?\n[ \t]*)?`
+)
+
+func intraParagraphPhrase(words ...string) string {
+	return strings.Join(words, intraParagraphWS)
+}
+
+var keypairInvalidPublicKeyErrorRegex = regexp.MustCompile(
+	`(?i)` +
+		intraParagraphPhrase("Unable", "to", "create", "keypair:") +
+		intraParagraphGap +
+		`(?:` +
+		intraParagraphPhrase("invalid", "public", "key") + `|` +
+		intraParagraphPhrase("parse", "ssh", "public", "key") + `|` +
+		intraParagraphPhrase("failed", "to", "generate", "fingerprint") +
+		`)`,
 )
 
 // T008: Acceptance test - Create keypair with user-provided public key.
@@ -175,10 +202,145 @@ func TestAccKeypairResource_InvalidPublicKey(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config:      testAccKeypairResourceConfig_invalidKey,
-				ExpectError: regexp.MustCompile(`failed to generate fingerprint`),
+				ExpectError: keypairInvalidPublicKeyErrorRegex,
 			},
 		},
 	})
+}
+
+func TestKeypairInvalidPublicKeyErrorRegex(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		wantMatch bool
+	}{
+		{
+			name: "current VPS single-line output",
+			input: "Error: Create Error\n\n" +
+				"  with zillaforge_keypair.test,\n" +
+				"  on terraform_plugin_test.tf line 2:\n\n" +
+				"Unable to create keypair: HTTP 400 (code 11020001): Invalid Input[invalid public key: parse ssh public key failed: ssh: no key found]",
+			wantMatch: true,
+		},
+		{
+			name: "legacy VPS output",
+			input: "Error: Create Error\n\n" +
+				"Unable to create keypair: failed to generate fingerprint",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped LF invalid public key starting continuation line",
+			input: "Error: Create Error\n\n" +
+				"Unable to create keypair: HTTP 400 (code 11020001): Invalid Input[\n" +
+				"invalid public key: ssh: no key found]",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped CRLF invalid public key starting continuation line",
+			input: "Error: Create Error\r\n\r\n" +
+				"Unable to create keypair: HTTP 400 (code 11020001): Invalid Input[\r\n" +
+				"  invalid public key]",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped LF parse ssh public key starting continuation line",
+			input: "Error: Create Error\n\n" +
+				"Unable to create keypair: HTTP 400 (code 11020001):\n" +
+				"parse ssh public key failed: ssh: no key found",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped CRLF parse ssh public key starting continuation line",
+			input: "Error: Create Error\r\n\r\n" +
+				"Unable to create keypair: HTTP 400:\r\n" +
+				"  parse ssh\r\n" +
+				"  public key failed",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped LF failed to generate fingerprint starting continuation line",
+			input: "Error: Create Error\n\n" +
+				"Unable to create keypair:\n" +
+				"failed to generate fingerprint",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped CRLF failed to generate fingerprint starting continuation line",
+			input: "Error: Create Error\r\n\r\n" +
+				"Unable to\r\n" +
+				"create keypair: backend rejected key:\r\n" +
+				"  failed to\r\n" +
+				"  generate fingerprint",
+			wantMatch: true,
+		},
+		{
+			name: "negative generic Create Error from another resource",
+			input: "Error: Create Error\n\n" +
+				"Unable to create server: invalid public key",
+			wantMatch: false,
+		},
+		{
+			name: "negative unrelated keypair duplicate name error",
+			input: "Error: Create Error\n\n" +
+				"Unable to create keypair: Key pair 'test-invalid-key' already exists",
+			wantMatch: false,
+		},
+		{
+			name: "negative unrelated keypair quota exceeded error",
+			input: "Error: Create Error\n\n" +
+				"Unable to create keypair: HTTP 400: quota exceeded",
+			wantMatch: false,
+		},
+		{
+			name: "negative unrelated keypair HTTP 403 error",
+			input: "Error: Create Error\n\n" +
+				"Unable to create keypair: HTTP 403 Forbidden",
+			wantMatch: false,
+		},
+		{
+			name: "negative cross-diagnostic blank line LF",
+			input: "Unable to create keypair: HTTP 403 Forbidden\n\n" +
+				"Error: Validation Error\n" +
+				"invalid public key",
+			wantMatch: false,
+		},
+		{
+			name: "negative cross-diagnostic blank line CRLF",
+			input: "Unable to create keypair: HTTP 500 Internal Server Error\r\n\r\n" +
+				"parse ssh public key failed",
+			wantMatch: false,
+		},
+		{
+			name: "negative cross-diagnostic whitespace-only blank line",
+			input: "Unable to create keypair: HTTP 500\n   \n" +
+				"failed to generate fingerprint",
+			wantMatch: false,
+		},
+		{
+			name:      "negative blank line inside Unable to create keypair phrase",
+			input:     "Unable to\n\ncreate keypair: invalid public key",
+			wantMatch: false,
+		},
+		{
+			name:      "negative blank line inside invalid public key phrase",
+			input:     "Unable to create keypair: invalid\n\npublic key",
+			wantMatch: false,
+		},
+		{
+			name:      "negative whitespace blank line inside failed to generate fingerprint phrase",
+			input:     "Unable to create keypair: failed to\n   \ngenerate fingerprint",
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := keypairInvalidPublicKeyErrorRegex.MatchString(tc.input)
+			if got != tc.wantMatch {
+				t.Errorf("MatchString() = %v, want %v for input:\n%s", got, tc.wantMatch, tc.input)
+			}
+		})
+	}
 }
 
 const testAccKeypairResourceConfig_invalidKey = `

@@ -813,10 +813,10 @@ func (st tfStateFile) findAttrs(resType, resName string) map[string]interface{} 
 	return nil
 }
 
-func (st tfStateFile) findInstance(resType, resName string) *tfStateInstance {
+func (st tfStateFile) findServerInstance(resName string) *tfStateInstance {
 	for i := range st.Resources {
 		r := &st.Resources[i]
-		if r.Type == resType && r.Name == resName && len(r.Instances) > 0 {
+		if r.Type == "zillaforge_server" && r.Name == resName && len(r.Instances) > 0 {
 			inst := r.Instances[0]
 			return &inst
 		}
@@ -1127,7 +1127,7 @@ resource "zillaforge_server" "srv" {
 				api.setOverride(nil)
 			}
 
-			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			inst := tf.readState().findServerInstance("srv")
 			if inst == nil {
 				t.Fatal("expected server instance in state")
 			}
@@ -2737,7 +2737,7 @@ resource "zillaforge_server" "async_err" {
 				if code == 0 {
 					t.Fatalf("expected non-zero exit when post-create NICs().List returns %d", nicStatus)
 				}
-				inst := tf.readState().findInstance("zillaforge_server", "async_err")
+				inst := tf.readState().findServerInstance("async_err")
 				if inst == nil {
 					t.Fatalf("expected server ID persisted in state after post-create NIC HTTP %d", nicStatus)
 				}
@@ -2820,7 +2820,7 @@ resource "zillaforge_server" "sync_nic_err" {
 		if code == 0 {
 			t.Fatalf("expected non-zero exit on synchronous NICs().List failure:\n%s", out)
 		}
-		inst := tf.readState().findInstance("zillaforge_server", "sync_nic_err")
+		inst := tf.readState().findServerInstance("sync_nic_err")
 		if inst == nil {
 			t.Fatal("expected server persisted in state on synchronous NICs().List failure")
 		}
@@ -2966,7 +2966,7 @@ resource "zillaforge_server" "srv" {
 			t.Fatalf("expected apply to fail on server ERROR:\n%s", out)
 		}
 
-		inst := tf.readState().findInstance("zillaforge_server", "srv")
+		inst := tf.readState().findServerInstance("srv")
 		if inst == nil {
 			t.Fatal("expected failed server persisted in terraform.tfstate")
 		}
@@ -3024,7 +3024,7 @@ resource "zillaforge_server" "srv" {
 			if code == 0 {
 				t.Fatalf("expected apply to fail on create timeout:\n%s", out)
 			}
-			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			inst := tf.readState().findServerInstance("srv")
 			if inst == nil || inst.Status != "tainted" {
 				t.Fatalf("expected tainted instance persisted, got %+v", inst)
 			}
@@ -3095,7 +3095,7 @@ resource "zillaforge_server" "srv" {
 			if elapsed > 10*time.Second {
 				t.Fatalf("stalled final Get took %v; expected bounded timeouts.create", elapsed)
 			}
-			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			inst := tf.readState().findServerInstance("srv")
 			if inst == nil || inst.Status != "tainted" {
 				t.Fatalf("expected tainted instance persisted after stalled final Get, got %+v", inst)
 			}
@@ -3144,7 +3144,7 @@ resource "zillaforge_server" "srv" {
 			if code == 0 {
 				t.Fatalf("expected apply failure on polling 403:\n%s", out)
 			}
-			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			inst := tf.readState().findServerInstance("srv")
 			if inst == nil || inst.Status != "tainted" {
 				t.Fatalf("expected tainted instance on polling error, got %+v", inst)
 			}
@@ -3262,7 +3262,7 @@ resource "zillaforge_server" "srv" {
 			if code == 0 {
 				t.Fatalf("expected apply error:\n%s", out)
 			}
-			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			inst := tf.readState().findServerInstance("srv")
 			if inst == nil || inst.Status != "tainted" {
 				t.Fatalf("expected tainted fallback instance on probe 503, got %+v", inst)
 			}
@@ -3337,7 +3337,7 @@ resource "zillaforge_server" "srv" {
 				if code == 0 {
 					t.Fatalf("expected apply error on partial FIP association:\n%s", out)
 				}
-				inst := tf.readState().findInstance("zillaforge_server", "srv")
+				inst := tf.readState().findServerInstance("srv")
 				if inst == nil || inst.Status != "tainted" {
 					t.Fatalf("expected tainted instance, got %+v", inst)
 				}
@@ -3426,7 +3426,7 @@ resource "zillaforge_server" "srv" {
 			tf.writeMainTF(renderHCL("l5-normal-srv"))
 			tf.mustRun("apply", "-auto-approve")
 
-			inst := tf.readState().findInstance("zillaforge_server", "srv")
+			inst := tf.readState().findServerInstance("srv")
 			if inst == nil || inst.Status == "tainted" {
 				t.Fatalf("expected normal non-tainted instance, got %+v", inst)
 			}
@@ -3456,7 +3456,7 @@ resource "zillaforge_server" "srv" {
 			if redundantAssoc.Load() != 0 {
 				t.Fatalf("expected 0 redundant Associate calls during name-only Update, got %d", redundantAssoc.Load())
 			}
-			afterUpdate := tf.readState().findInstance("zillaforge_server", "srv")
+			afterUpdate := tf.readState().findServerInstance("srv")
 			if afterUpdate == nil {
 				t.Fatal("expected instance after update")
 			}
@@ -3563,7 +3563,7 @@ resource "zillaforge_server" "srv" {
 				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 0 {
 					t.Fatalf("expected no-op plan (0 disassociates) when only floating_ip_id + runtime-only fields changed under delayed visibility, got %d", got)
 				}
-				inst := tf.readState().findInstance("zillaforge_server", "srv")
+				inst := tf.readState().findServerInstance("srv")
 				if got := inst.pendingInlineFIPs(t); !reflect.DeepEqual(got, map[string][]string{testNetworkID: {fip1}}) {
 					t.Fatalf("expected candidate preserved across no-op apply, got %#v", got)
 				}
@@ -3591,7 +3591,7 @@ resource "zillaforge_server" "srv" {
 				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 1 {
 					t.Fatalf("expected mutable edit Update to disassociate hidden fip1 once, got %d", got)
 				}
-				afterReconcile := tf.readState().findInstance("zillaforge_server", "srv")
+				afterReconcile := tf.readState().findServerInstance("srv")
 				if got := afterReconcile.pendingInlineFIPs(t); len(got) != 0 {
 					t.Fatalf("expected hidden candidate cleared after reconciliation, got %#v", got)
 				}
@@ -3656,7 +3656,7 @@ resource "zillaforge_server" "srv" {
 				if got := api.countRequests(http.MethodPost, "/floatingips/"+fip1+"/disassociate"); got != 1 {
 					t.Fatalf("expected visibility recovery apply to disassociate fip1 once, got %d", got)
 				}
-				afterReconcile := tf.readState().findInstance("zillaforge_server", "srv")
+				afterReconcile := tf.readState().findServerInstance("srv")
 				if got := afterReconcile.pendingInlineFIPs(t); len(got) != 0 {
 					t.Fatalf("expected candidate cleared after visibility recovery, got %#v", got)
 				}
@@ -3872,7 +3872,7 @@ resource "zillaforge_server" "srv" {
 		if code == 0 {
 			t.Fatalf("expected apply error on post-association Servers().Get 503:\n%s", out)
 		}
-		inst := tf.readState().findInstance("zillaforge_server", "srv")
+		inst := tf.readState().findServerInstance("srv")
 		if inst == nil || inst.Status != "tainted" {
 			t.Fatalf("expected tainted instance, got %+v", inst)
 		}

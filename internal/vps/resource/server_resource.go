@@ -451,7 +451,6 @@ func persistPartialCreatedServerState(
 	serverToPersist *serversdk.ServerResource,
 	plan resourcemodels.ServerResourceModel,
 	planNetworkAttachments []resourcemodels.NetworkAttachmentModel,
-	observedNICs []*servermodels.ServerNIC,
 	stateOut stateSetter,
 	privOut privateStateSetter,
 ) diag.Diagnostics {
@@ -464,18 +463,16 @@ func persistPartialCreatedServerState(
 		return persistDiags
 	}
 
-	state, mapDiags := helper.MapServerWithNICsToState(ctx, serverToPersist, observedNICs)
+	state, mapDiags := helper.MapServerWithNICsToState(ctx, serverToPersist, nil)
 	persistDiags.Append(mapDiags...)
 	mappingFailed := mapDiags.HasError()
 
-	if observedNICs == nil {
-		plannedList, planListDiags := helper.BuildPlannedNetworkAttachments(ctx, planNetworkAttachments)
-		persistDiags.Append(planListDiags...)
-		if planListDiags.HasError() {
-			mappingFailed = true
-		} else {
-			state.NetworkAttachment = plannedList
-		}
+	plannedList, planListDiags := helper.BuildPlannedNetworkAttachments(ctx, planNetworkAttachments)
+	persistDiags.Append(planListDiags...)
+	if planListDiags.HasError() {
+		mappingFailed = true
+	} else {
+		state.NetworkAttachment = plannedList
 	}
 
 	defaultSGs := make(map[string]defaultSGState)
@@ -996,7 +993,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 					serverToPersist,
 					plan,
 					planNetworkAttachments,
-					nil,
 					&resp.State,
 					resp.Private,
 				)
@@ -1019,7 +1015,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 				serverRes,
 				plan,
 				planNetworkAttachments,
-				nil,
 				&resp.State,
 				resp.Private,
 			)
@@ -1042,7 +1037,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 				serverRes,
 				plan,
 				planNetworkAttachments,
-				nil,
 				&resp.State,
 				resp.Private,
 			)
@@ -1067,7 +1061,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 			serverRes,
 			plan,
 			planNetworkAttachments,
-			nil,
 			&resp.State,
 			resp.Private,
 		)

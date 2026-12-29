@@ -4,6 +4,7 @@
 package data_test
 
 import (
+	"fmt"
 	"regexp"
 	"testing"
 
@@ -155,23 +156,144 @@ data "zillaforge_networks" "test" {}
 	})
 }
 
+var networkDataSourceAPIErrorRegex = buildDataSourceAPIErrorRegex("networks")
+
 // T041: Test API error handling.
 func TestAccNetworkDataSource_apiErrorHandling(t *testing.T) {
+	skipUnlessAccTest(t)
+	endpoint := startAcceptAndCloseLoopbackServer(t)
+
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { provider.TestAccPreCheck(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: `
+				// Inherit real IAM credentials/region/identity endpoint from the acceptance environment
+				// and override only api_endpoint to simulate a VPS transport failure during Read.
+				Config: fmt.Sprintf(`
 provider "zillaforge" {
-	api_endpoint = "http://127.0.0.1:1"
-	api_key = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.signature"
+	api_endpoint = %q
 }
 
 data "zillaforge_networks" "test" {}
-`,
-				ExpectError: regexp.MustCompile(`(?i)connection refused|connect:|timeout|EOF|no such host`),
+`, endpoint),
+				ExpectError: networkDataSourceAPIErrorRegex,
 			},
 		},
 	})
+}
+
+func TestNetworkDataSourceAPIErrorRegex(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		wantMatch bool
+	}{
+		{
+			name: "single line EOF",
+			input: "Error: Networks list error\n\n" +
+				"  with data.zillaforge_networks.test,\n" +
+				"  on terraform_plugin_test.tf line 7:\n\n" +
+				`Failed to list networks using SDK: SDK error: network error: Get "http://127.0.0.1:43210/api/v1/project/p1/networks": EOF`,
+			wantMatch: true,
+		},
+		{
+			name: "wrapped LF with SDK and EOF starting continuation lines",
+			input: "Error: Networks list error\n\n" +
+				"Failed to list networks using SDK:\n" +
+				"SDK error: network error: Get \"http://127.0.0.1:43210/api/v1/project/p1/networks\":\n" +
+				"EOF",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped indented LF with phrase wrap and connection reset by peer",
+			input: "Error: Networks list error\n\n" +
+				"  Failed to list\n" +
+				"  networks using SDK: transport failure\n" +
+				"  SDK error:\n" +
+				"  network error: read tcp 127.0.0.1:50000->127.0.0.1:43210: read: connection\n" +
+				"  reset by peer",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped CRLF with SDK and EOF starting continuation lines",
+			input: "Error: Networks list error\r\n\r\n" +
+				"Failed to list networks using SDK:\r\n" +
+				"  SDK error: network error: Get \"http://127.0.0.1:43210/networks\":\r\n" +
+				"  EOF",
+			wantMatch: true,
+		},
+		{
+			name: "wrapped CRLF with connection refused",
+			input: "Error: Networks list error\r\n\r\n" +
+				"Failed to list networks using SDK: dial failure\r\n" +
+				"SDK error: network error: dial tcp 127.0.0.1:43210:\r\n" +
+				"connect: connection\r\n" +
+				"refused",
+			wantMatch: true,
+		},
+		{
+			name:      "negative EOF embedded in another word",
+			input:     "Failed to list networks using SDK: SDK error: network error: MYEOF",
+			wantMatch: false,
+		},
+		{
+			name:      "negative EOF with word suffix",
+			input:     "Failed to list networks using SDK: SDK error: network error: EOF2",
+			wantMatch: false,
+		},
+		{
+			name:      "negative unrelated IAM 403 error",
+			input:     "Error: SDK Initialization Failed\n\nFailed to resolve project: HTTP 403 Forbidden",
+			wantMatch: false,
+		},
+		{
+			name:      "negative wrong data source detail",
+			input:     "Failed to list flavors using SDK: SDK error: network error: EOF",
+			wantMatch: false,
+		},
+		{
+			name: "negative cross-diagnostic blank line LF",
+			input: "Failed to list networks using SDK: HTTP 500 internal error\n\n" +
+				"Error: Other resource\n" +
+				"SDK error: network error: EOF",
+			wantMatch: false,
+		},
+		{
+			name: "negative cross-diagnostic blank line CRLF",
+			input: "Failed to list networks using SDK: SDK error: network error: timeout\r\n\r\n" +
+				"Another diagnostic mentioning EOF",
+			wantMatch: false,
+		},
+		{
+			name: "negative cross-diagnostic whitespace-only blank line",
+			input: "Failed to list networks using SDK: HTTP 500\n   \n" +
+				"SDK error: network error: EOF",
+			wantMatch: false,
+		},
+		{
+			name:      "negative blank line inside Failed to list networks phrase",
+			input:     "Failed to list\n\nnetworks using SDK: SDK error: network error: EOF",
+			wantMatch: false,
+		},
+		{
+			name:      "negative blank line inside SDK error phrase",
+			input:     "Failed to list networks using SDK: SDK error:\n\nnetwork error: EOF",
+			wantMatch: false,
+		},
+		{
+			name:      "negative whitespace blank line inside connection reset phrase",
+			input:     "Failed to list networks using SDK: SDK error: network error: connection\n   \nreset by peer",
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := networkDataSourceAPIErrorRegex.MatchString(tc.input)
+			if got != tc.wantMatch {
+				t.Errorf("MatchString() = %v, want %v for input:\n%s", got, tc.wantMatch, tc.input)
+			}
+		})
+	}
 }

@@ -360,7 +360,7 @@ func TestServerResource_PersistPartialCreatedServerState(t *testing.T) {
 		stateOut := &stubStateSetter{}
 		privOut := newStubPrivateState()
 
-		diags := persistPartialCreatedServerState(ctx, serverRes, plan, planAttachments, nil, stateOut, privOut)
+		diags := persistPartialCreatedServerState(ctx, serverRes, plan, planAttachments, stateOut, privOut)
 		if diags.HasError() {
 			t.Fatalf("unexpected diags: %v", diags)
 		}
@@ -397,7 +397,7 @@ func TestServerResource_PersistPartialCreatedServerState(t *testing.T) {
 		stateOut := &stubStateSetter{err: setErr}
 		privOut := newStubPrivateState()
 
-		diags := persistPartialCreatedServerState(ctx, serverRes, plan, planAttachments, nil, stateOut, privOut)
+		diags := persistPartialCreatedServerState(ctx, serverRes, plan, planAttachments, stateOut, privOut)
 		if !diags.HasError() {
 			t.Fatal("expected error diagnostic from stub stateSetter")
 		}
@@ -427,7 +427,7 @@ func TestServerResource_PersistPartialCreatedServerState(t *testing.T) {
 		}
 		privOut := newStubPrivateState()
 
-		diags := persistPartialCreatedServerState(ctx, serverRes, plan, planAttachments, nil, &tfState, privOut)
+		diags := persistPartialCreatedServerState(ctx, serverRes, plan, planAttachments, &tfState, privOut)
 		if !diags.HasError() {
 			t.Fatal("expected error diagnostic from incompatible tfsdk.State.Set")
 		}
@@ -437,7 +437,7 @@ func TestServerResource_PersistPartialCreatedServerState(t *testing.T) {
 		stateOut := &stubStateSetter{}
 		privOut := newStubPrivateState()
 
-		diags := persistPartialCreatedServerState(ctx, &serversdk.ServerResource{Server: &servermodels.Server{}}, plan, planAttachments, nil, stateOut, privOut)
+		diags := persistPartialCreatedServerState(ctx, &serversdk.ServerResource{Server: &servermodels.Server{}}, plan, planAttachments, stateOut, privOut)
 		if !diags.HasError() {
 			t.Fatal("expected error diagnostic for empty server ID")
 		}
