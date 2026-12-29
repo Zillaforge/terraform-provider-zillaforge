@@ -547,6 +547,48 @@ resource "zillaforge_security_group" "test" {
 }
 `
 
+// Acceptance test - Reject explicit declaration of VPS system-managed egress rules.
+func TestAccSecurityGroup_RejectSystemEgressRules(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      testAccSecurityGroupConfig_systemRuleCloudInit,
+				ExpectError: regexp.MustCompile(`(?is)cloud-init\s+metadata.*automatically\s+managed\s+by\s+ZillaForge\s+VPS`),
+			},
+			{
+				Config:      testAccSecurityGroupConfig_systemRuleDHCP,
+				ExpectError: regexp.MustCompile(`(?is)DHCP.*automatically\s+managed\s+by\s+ZillaForge\s+VPS`),
+			},
+		},
+	})
+}
+
+const testAccSecurityGroupConfig_systemRuleCloudInit = `
+resource "zillaforge_security_group" "reject_cloud_init" {
+  name = "test-reject-cloud-init-sg"
+
+  egress_rule {
+    protocol         = "tcp"
+    port_range       = "80"
+    destination_cidr = "169.254.169.254/32"
+  }
+}
+`
+
+const testAccSecurityGroupConfig_systemRuleDHCP = `
+resource "zillaforge_security_group" "reject_dhcp" {
+  name = "test-reject-dhcp-sg"
+
+  egress_rule {
+    protocol         = "udp"
+    port_range       = "67-68"
+    destination_cidr = "0.0.0.0/0"
+  }
+}
+`
+
 const testAccSecurityGroupConfig_deleteBlocked = `
 data "zillaforge_flavors" "test" {}
 

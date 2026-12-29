@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -159,6 +160,26 @@ func (m *mockVPSAPI) resetRequests() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.requests = nil
+}
+
+func (m *mockVPSAPI) snapshotRequests() []recordedRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]recordedRequest, len(m.requests))
+	copy(out, m.requests)
+	return out
+}
+
+func (m *mockVPSAPI) countRequestsContaining(method, pathSubstr string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, req := range m.requests {
+		if req.Method == method && strings.Contains(req.Path, pathSubstr) {
+			n++
+		}
+	}
+	return n
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
@@ -574,7 +595,93 @@ func (m *mockVPSAPI) handleKeypairsLocked(w http.ResponseWriter, r *http.Request
 	writeVPSNotFound(w, "unsupported keypair route")
 }
 
+// Independent hardcoded VPS system-rule tuples for mockVPSAPI (must not call provider helpers).
+func mockIsVPSSystemRule(r sgmodels.SecurityGroupRule) bool {
+	if r.Direction != sgmodels.DirectionEgress {
+		return false
+	}
+	proto := strings.ToLower(string(r.Protocol))
+	if proto == "tcp" && r.PortMin == 80 && r.PortMax == 80 && r.RemoteCIDR == "169.254.169.254/32" {
+		return true
+	}
+	if proto == "udp" && r.PortMin == 67 && r.PortMax == 68 && r.RemoteCIDR == "0.0.0.0/0" {
+		return true
+	}
+	return false
+}
+
+func mockSameRuleTuple(a, b sgmodels.SecurityGroupRule) bool {
+	return a.Direction == b.Direction &&
+		strings.EqualFold(string(a.Protocol), string(b.Protocol)) &&
+		a.PortMin == b.PortMin &&
+		a.PortMax == b.PortMax &&
+		a.RemoteCIDR == b.RemoteCIDR
+}
+
+func (m *mockVPSAPI) newMockVPSSystemRulesLocked() []sgmodels.SecurityGroupRule {
+	return []sgmodels.SecurityGroupRule{
+		{
+			ID:         m.nextUUID('f'),
+			Direction:  sgmodels.DirectionEgress,
+			Protocol:   sgmodels.ProtocolTCP,
+			PortMin:    80,
+			PortMax:    80,
+			RemoteCIDR: "169.254.169.254/32",
+		},
+		{
+			ID:         m.nextUUID('f'),
+			Direction:  sgmodels.DirectionEgress,
+			Protocol:   sgmodels.ProtocolUDP,
+			PortMin:    67,
+			PortMax:    68,
+			RemoteCIDR: "0.0.0.0/0",
+		},
+	}
+}
+
 func (m *mockVPSAPI) handleSecurityGroupsLocked(w http.ResponseWriter, r *http.Request, parts []string, body []byte) {
+	// GET /security_groups
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		detail := r.URL.Query().Get("detail") == "true"
+		ids := make([]string, 0, len(m.securityGroups))
+		for id := range m.securityGroups {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+
+		list := make([]sgmodels.SecurityGroup, 0, len(ids))
+		for _, id := range ids {
+			sg := *m.securityGroups[id]
+			if detail {
+				// Return rules in deliberately unsorted (descending) order to verify deterministic data source sorting.
+				unsorted := make([]sgmodels.SecurityGroupRule, len(sg.Rules))
+				copy(unsorted, sg.Rules)
+				sort.SliceStable(unsorted, func(i, j int) bool {
+					if unsorted[i].PortMin != unsorted[j].PortMin {
+						return unsorted[i].PortMin > unsorted[j].PortMin
+					}
+					if unsorted[i].PortMax != unsorted[j].PortMax {
+						return unsorted[i].PortMax > unsorted[j].PortMax
+					}
+					if unsorted[i].Protocol != unsorted[j].Protocol {
+						return unsorted[i].Protocol > unsorted[j].Protocol
+					}
+					return unsorted[i].RemoteCIDR > unsorted[j].RemoteCIDR
+				})
+				sg.Rules = unsorted
+			} else {
+				sg.Rules = nil
+			}
+			list = append(list, sg)
+		}
+
+		writeJSON(w, http.StatusOK, sgmodels.SecurityGroupListResponse{
+			SecurityGroups: list,
+		})
+		return
+	}
+
+	// POST /security_groups
 	if len(parts) == 1 && r.Method == http.MethodPost {
 		var req sgmodels.SecurityGroupCreateRequest
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -582,7 +689,7 @@ func (m *mockVPSAPI) handleSecurityGroupsLocked(w http.ResponseWriter, r *http.R
 			return
 		}
 		id := m.nextUUID('e')
-		rules := make([]sgmodels.SecurityGroupRule, 0, len(req.Rules))
+		rules := make([]sgmodels.SecurityGroupRule, 0, len(req.Rules)+2)
 		for _, rr := range req.Rules {
 			portMin := 0
 			if rr.PortMin != nil {
@@ -601,6 +708,23 @@ func (m *mockVPSAPI) handleSecurityGroupsLocked(w http.ResponseWriter, r *http.R
 				RemoteCIDR: rr.RemoteCIDR,
 			})
 		}
+
+		// Auto-insert mandatory VPS system rules (cloud-init and DHCP) if absent, prepended in unsorted order.
+		var missingSys []sgmodels.SecurityGroupRule
+		for _, sysRule := range m.newMockVPSSystemRulesLocked() {
+			present := false
+			for _, existing := range rules {
+				if mockSameRuleTuple(existing, sysRule) {
+					present = true
+					break
+				}
+			}
+			if !present {
+				missingSys = append(missingSys, sysRule)
+			}
+		}
+		rules = append(missingSys, rules...)
+
 		sg := &sgmodels.SecurityGroup{
 			ID:          id,
 			Name:        req.Name,
@@ -625,6 +749,25 @@ func (m *mockVPSAPI) handleSecurityGroupsLocked(w http.ResponseWriter, r *http.R
 			}
 			writeJSON(w, http.StatusOK, sg)
 			return
+		case http.MethodPut:
+			sg, ok := m.securityGroups[id]
+			if !ok {
+				writeVPSNotFound(w, "security group not found")
+				return
+			}
+			var req sgmodels.SecurityGroupUpdateRequest
+			if err := json.Unmarshal(body, &req); err != nil {
+				writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+				return
+			}
+			if req.Name != nil {
+				sg.Name = *req.Name
+			}
+			if req.Description != nil {
+				sg.Description = *req.Description
+			}
+			writeJSON(w, http.StatusOK, sg)
+			return
 		case http.MethodDelete:
 			if _, ok := m.securityGroups[id]; !ok {
 				writeVPSNotFound(w, "security group not found")
@@ -634,6 +777,70 @@ func (m *mockVPSAPI) handleSecurityGroupsLocked(w http.ResponseWriter, r *http.R
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+	}
+
+	// POST /security_groups/{id}/rules
+	if len(parts) == 3 && parts[2] == "rules" && r.Method == http.MethodPost {
+		sgID := parts[1]
+		sg, ok := m.securityGroups[sgID]
+		if !ok {
+			writeVPSNotFound(w, "security group not found")
+			return
+		}
+		var req sgmodels.SecurityGroupRuleCreateRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+			return
+		}
+		portMin := 0
+		if req.PortMin != nil {
+			portMin = *req.PortMin
+		}
+		portMax := 0
+		if req.PortMax != nil {
+			portMax = *req.PortMax
+		}
+		candidate := sgmodels.SecurityGroupRule{
+			ID:         m.nextUUID('f'),
+			Direction:  req.Direction,
+			Protocol:   req.Protocol,
+			PortMin:    portMin,
+			PortMax:    portMax,
+			RemoteCIDR: req.RemoteCIDR,
+		}
+		for _, existing := range sg.Rules {
+			if mockSameRuleTuple(existing, candidate) {
+				writeVPSError(w, http.StatusConflict, 15000009, "security group rule already exists")
+				return
+			}
+		}
+		sg.Rules = append(sg.Rules, candidate)
+		writeJSON(w, http.StatusCreated, candidate)
+		return
+	}
+
+	// DELETE /security_groups/{id}/rules/{ruleID}
+	if len(parts) == 4 && parts[2] == "rules" && r.Method == http.MethodDelete {
+		sgID := parts[1]
+		ruleID := parts[3]
+		sg, ok := m.securityGroups[sgID]
+		if !ok {
+			writeVPSNotFound(w, "security group not found")
+			return
+		}
+		for i, existing := range sg.Rules {
+			if existing.ID == ruleID {
+				if mockIsVPSSystemRule(existing) {
+					writeVPSError(w, http.StatusConflict, 15000009, "cannot delete mandatory VPS system security group rule")
+					return
+				}
+				sg.Rules = append(sg.Rules[:i], sg.Rules[i+1:]...)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		writeVPSNotFound(w, "security group rule not found")
+		return
 	}
 
 	writeVPSNotFound(w, "unsupported security group route")
@@ -688,6 +895,7 @@ func (inst tfStateInstance) hasDefaultSecurityGroupIDs(t *testing.T) bool {
 
 type tfStateFile struct {
 	Resources []struct {
+		Mode      string            `json:"mode,omitempty"`
 		Type      string            `json:"type"`
 		Name      string            `json:"name"`
 		Instances []tfStateInstance `json:"instances"`
@@ -806,7 +1014,16 @@ func (st tfStateFile) resourceCount() int {
 
 func (st tfStateFile) findAttrs(resType, resName string) map[string]interface{} {
 	for _, r := range st.Resources {
-		if r.Type == resType && r.Name == resName && len(r.Instances) > 0 {
+		if (r.Mode == "" || r.Mode == "managed") && r.Type == resType && r.Name == resName && len(r.Instances) > 0 {
+			return r.Instances[0].Attributes
+		}
+	}
+	return nil
+}
+
+func (st tfStateFile) findDataAttrs(resType, resName string) map[string]interface{} {
+	for _, r := range st.Resources {
+		if r.Mode == "data" && r.Type == resType && r.Name == resName && len(r.Instances) > 0 {
 			return r.Instances[0].Attributes
 		}
 	}

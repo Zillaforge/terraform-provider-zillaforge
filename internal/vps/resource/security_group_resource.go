@@ -26,6 +26,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &SecurityGroupResource{}
 var _ resource.ResourceWithImportState = &SecurityGroupResource{}
+var _ resource.ResourceWithValidateConfig = &SecurityGroupResource{}
 
 // NewSecurityGroupResource creates a new instance of the security group resource.
 func NewSecurityGroupResource() resource.Resource {
@@ -43,7 +44,7 @@ func (r *SecurityGroupResource) Metadata(ctx context.Context, req resource.Metad
 
 func (r *SecurityGroupResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages security groups for VPS instances in ZillaForge. Security groups act as stateful virtual firewalls that control inbound and outbound traffic using protocol, port, and CIDR-based rules. Multiple security groups can be attached to a single instance, with rules evaluated using union logic (most permissive wins).",
+		MarkdownDescription: "Manages security groups for VPS instances in ZillaForge. Security groups act as stateful virtual firewalls that control inbound and outbound traffic using protocol, port, and CIDR-based rules. Multiple security groups can be attached to a single instance, with rules evaluated using union logic (most permissive wins). ZillaForge VPS automatically creates and protects two mandatory IPv4 system-managed egress rules on every security group: cloud-init metadata (`tcp` port `80` to `169.254.169.254/32`) and DHCP (`udp` ports `67-68` to `0.0.0.0/0`). These system-managed rules are excluded from `zillaforge_security_group` state and must not be declared in `egress_rule` blocks.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -101,7 +102,7 @@ func (r *SecurityGroupResource) Schema(ctx context.Context, req resource.SchemaR
 				},
 			},
 			"egress_rule": schema.ListNestedBlock{
-				MarkdownDescription: "Outbound firewall rules that control traffic FROM instances attached to this security group. Rules specify allowed destination traffic by protocol, port range, and destination CIDR block. Empty list denies all outbound traffic.",
+				MarkdownDescription: "Outbound firewall rules that control traffic FROM instances attached to this security group. Rules specify allowed destination traffic by protocol, port range, and destination CIDR block. An empty list denies all outbound traffic except for the two mandatory IPv4 VPS system-managed egress rules automatically maintained by VPS: cloud-init metadata (`tcp` port `80` to `169.254.169.254/32`) and DHCP (`udp` ports `67-68` to `0.0.0.0/0`). Do not declare these two system-managed rules in `egress_rule` blocks; they are excluded from resource state and rejected during validation.",
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"protocol": schema.StringAttribute{
@@ -145,6 +146,46 @@ func (r *SecurityGroupResource) Configure(ctx context.Context, req resource.Conf
 	projectClient, ok := req.ProviderData.(*cloudsdk.ProjectClient)
 	if ok {
 		r.client = projectClient
+	}
+}
+
+func (r *SecurityGroupResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config resourcemodels.SecurityGroupResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if config.EgressRule.IsNull() || config.EgressRule.IsUnknown() {
+		return
+	}
+
+	for i, elem := range config.EgressRule.Elements() {
+		obj, ok := elem.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+
+		attrs := obj.Attributes()
+		protocolVal, okProto := attrs["protocol"].(types.String)
+		portRangeVal, okPort := attrs["port_range"].(types.String)
+		destCIDRVal, okCIDR := attrs["destination_cidr"].(types.String)
+		if !okProto || !okPort || !okCIDR {
+			continue
+		}
+		if protocolVal.IsNull() || protocolVal.IsUnknown() ||
+			portRangeVal.IsNull() || portRangeVal.IsUnknown() ||
+			destCIDRVal.IsNull() || destCIDRVal.IsUnknown() {
+			continue
+		}
+
+		if sysRule, matched := helper.MatchSystemEgressRuleConfig(
+			protocolVal.ValueString(),
+			portRangeVal.ValueString(),
+			destCIDRVal.ValueString(),
+		); matched {
+			helper.AddSystemEgressRuleError(&resp.Diagnostics, i, sysRule)
+		}
 	}
 }
 
@@ -257,9 +298,12 @@ func (r *SecurityGroupResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	// Reorder API rules to match current state order to prevent phantom changes
+	// Reorder API rules to match current state order to prevent phantom changes.
+	// Filter system rules out of prior egress state so legacy states that still
+	// recorded VPS system rules preserve user rule ordering on first refresh.
 	state.IngressRule = helper.ReorderRulesToMatchPlan(ctx, state.IngressRule, apiIngressRules)
-	state.EgressRule = helper.ReorderRulesToMatchPlan(ctx, state.EgressRule, apiEgressRules)
+	priorEgressRules := helper.FilterSystemEgressRulesFromList(ctx, state.EgressRule)
+	state.EgressRule = helper.ReorderRulesToMatchPlan(ctx, priorEgressRules, apiEgressRules)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -278,10 +322,19 @@ func (r *SecurityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		"id": state.ID.ValueString(),
 	})
 
+	// Preflight build and validate planned rules before any VPS API call so
+	// late-resolved invalid or system-managed rules never mutate remote state.
+	rules, diags := helper.BuildSecurityGroupRules(ctx, plan)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	vpsClient := r.client.VPS()
 
-	// Update description if changed
-	if !plan.Description.Equal(state.Description) {
+	// Update description only when explicitly known and changed; omitted Optional+Computed
+	// descriptions can be unknown/null in plan and must not overwrite an existing description.
+	if !plan.Description.IsUnknown() && !plan.Description.IsNull() && !plan.Description.Equal(state.Description) {
 		updateReq := sgmodels.SecurityGroupUpdateRequest{
 			Description: plan.Description.ValueStringPointer(),
 		}
@@ -296,7 +349,7 @@ func (r *SecurityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		}
 	}
 
-	// Full rule replacement strategy (delete all, add new)
+	// Full rule replacement strategy (delete all non-system rules, add new)
 	// This is simpler than diff-based updates and ensures consistency
 	securityGroupResource, err := vpsClient.SecurityGroups().Get(ctx, state.ID.ValueString())
 	if err != nil {
@@ -309,26 +362,29 @@ func (r *SecurityGroupResource) Update(ctx context.Context, req resource.UpdateR
 
 	securityGroup := securityGroupResource.SecurityGroup
 
-	// Delete all existing rules using the Rules() client
+	// Delete all existing user-managed rules using the Rules() client
 	rulesClient := securityGroupResource.Rules()
 	for _, rule := range securityGroup.Rules {
+		if helper.IsSystemSecurityGroupRule(rule) {
+			continue
+		}
 		err := rulesClient.Delete(ctx, rule.ID)
 		if err != nil {
-			tflog.Warn(ctx, "Failed to delete rule during update", map[string]interface{}{
-				"rule_id": rule.ID,
-				"error":   err.Error(),
-			})
-			// Continue with other deletions
+			if helper.IsNotFound(err) {
+				tflog.Debug(ctx, "Security group rule already deleted before update", map[string]interface{}{
+					"rule_id": rule.ID,
+				})
+				continue
+			}
+			resp.Diagnostics.AddError(
+				"Failed to Delete Security Group Rule",
+				fmt.Sprintf("Unable to delete security group rule '%s': %s", rule.ID, err.Error()),
+			)
+			return
 		}
 	}
 
 	// Add new rules
-	rules, diags := helper.BuildSecurityGroupRules(ctx, plan)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	for _, rule := range rules {
 		_, err := rulesClient.Create(ctx, rule)
 		if err != nil {

@@ -37,7 +37,7 @@ func (d *SecurityGroupsDataSource) Metadata(ctx context.Context, req datasource.
 
 func (d *SecurityGroupsDataSource) Schema(ctx context.Context, req datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Queries existing security groups from ZillaForge VPS. Use this data source to retrieve security group details by ID or name, or to list all security groups in your project. Security groups returned include all ingress/egress rules and can be referenced in other resources.",
+		MarkdownDescription: "Queries existing security groups from ZillaForge VPS. Use this data source to retrieve security group details by ID or name, or to list all security groups in your project. Returned security groups include all ingress and egress rules returned by VPS detail APIs—including the two mandatory IPv4 VPS system-managed egress rules (cloud-init metadata `tcp` port `80` to `169.254.169.254/32` and DHCP `udp` ports `67-68` to `0.0.0.0/0`) when present—and can be referenced in other resources.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -90,7 +90,7 @@ func (d *SecurityGroupsDataSource) Schema(ctx context.Context, req datasource.Sc
 							},
 						},
 						"egress_rule": schema.ListNestedAttribute{
-							MarkdownDescription: "Outbound firewall rules that control traffic FROM instances attached to this security group.",
+							MarkdownDescription: "Outbound firewall rules that control traffic FROM instances attached to this security group. Includes all egress rules returned by VPS detail APIs, including the two mandatory IPv4 VPS system-managed egress rules when present: cloud-init metadata (`tcp` port `80` to `169.254.169.254/32`) and DHCP (`udp` ports `67-68` to `0.0.0.0/0`).",
 							Computed:            true,
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
