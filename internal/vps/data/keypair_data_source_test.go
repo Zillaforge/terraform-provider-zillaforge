@@ -32,7 +32,7 @@ data "zillaforge_keypairs" "test" {
 `
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			// First create a keypair to query
@@ -79,7 +79,7 @@ data "zillaforge_keypairs" "test" {
 `
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			// First create a keypair to query
@@ -110,7 +110,7 @@ data "zillaforge_keypairs" "test" {
 // T028: Acceptance test - List all keypairs (no filters).
 func TestAccKeypairDataSource_ListAll(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			// Create multiple keypairs
@@ -164,7 +164,7 @@ data "zillaforge_keypairs" "test" {
 // T029: Acceptance test - Both name and ID filters return validation error.
 func TestAccKeypairDataSource_MutualExclusivity(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -185,7 +185,7 @@ data "zillaforge_keypairs" "test" {
 // T030: Acceptance test - Non-existent ID returns error.
 func TestAccKeypairDataSource_NonExistentID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -205,7 +205,7 @@ data "zillaforge_keypairs" "test" {
 // T031: Acceptance test - Non-existent name returns empty list.
 func TestAccKeypairDataSource_NonExistentName(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

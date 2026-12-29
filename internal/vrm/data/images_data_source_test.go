@@ -6,78 +6,19 @@ package data_test
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"testing"
 
-	cloudsdk "github.com/Zillaforge/cloud-sdk"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/provider"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
-
-// skipIfNoMatchingImages queries VRM tags directly and skips the test when there are no tags matching the provided filters in the current test environment. This avoids passing tests that relied on an empty result set.
-func skipIfNoMatchingImages(t *testing.T, repo, tag, pattern string) {
-	apiEndpoint := os.Getenv("ZILLAFORGE_API_ENDPOINT")
-	apiKey := os.Getenv("ZILLAFORGE_API_KEY")
-	projectID := os.Getenv("ZILLAFORGE_PROJECT_ID")
-	projectSys := os.Getenv("ZILLAFORGE_PROJECT_SYS_CODE")
-	project := projectID
-	if project == "" {
-		project = projectSys
-	}
-
-	if apiKey == "" || project == "" {
-		t.Skip("Zillaforge API credentials or project not configured; skipping acceptance test")
-	}
-
-	client := cloudsdk.NewClient(apiEndpoint, apiKey)
-	proj, err := client.Project(t.Context(), project)
-	if err != nil {
-		t.Skipf("unable to initialize SDK client: %v; skipping acceptance test", err)
-	}
-
-	vrm := proj.VRM()
-	tags, err := vrm.Tags().List(t.Context(), nil)
-	if err != nil {
-		t.Skipf("unable to list tags from VRM: %v; skipping acceptance test", err)
-	}
-
-	// Apply same client-side filtering as the data source
-	for _, tt := range tags {
-		if repo != "" {
-			if tt.Repository == nil || tt.Repository.Name != repo {
-				continue
-			}
-		}
-		if tag != "" {
-			if tt.Name != tag {
-				continue
-			}
-		}
-		if pattern != "" {
-			matched, err := filepath.Match(pattern, tt.Name)
-			if err != nil {
-				continue
-			}
-			if !matched {
-				continue
-			}
-		}
-		return
-	}
-
-	t.Skip("No matching images in this environment; skipping acceptance test")
-}
 
 // T010: Acceptance test - Query images with both repository and tag filters.
 // Expected: Returns a list containing exactly one image (length 1) for the specified repository:tag.
 func TestAccImagesDataSource_RepositoryAndTag(t *testing.T) {
 	repo := os.Getenv("TF_ACC_IMAGES_REPOSITORY")
 	tag := os.Getenv("TF_ACC_IMAGES_TAG")
-	if repo == "" || tag == "" {
-		t.Skip("TF_ACC_IMAGES_REPOSITORY and TF_ACC_IMAGES_TAG must be set for this test")
-	}
 
 	cfg := fmt.Sprintf(`data "zillaforge_images" "test" {
   repository = "%s"
@@ -87,8 +28,7 @@ func TestAccImagesDataSource_RepositoryAndTag(t *testing.T) {
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
-			provider.TestAccPreCheck(t)
-			skipIfNoMatchingImages(t, repo, tag, "")
+			provider.TestAccPreCheckWithRequirements(t, provider.RequireImageFilterCase("RepositoryAndTag"))
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -134,9 +74,6 @@ func TestAccImagesDataSource_RepositoryAndTag(t *testing.T) {
 // Expected: Returns all tags for that repository sorted deterministically.
 func TestAccImagesDataSource_RepositoryOnly(t *testing.T) {
 	repo := os.Getenv("TF_ACC_IMAGES_REPOSITORY")
-	if repo == "" {
-		t.Skip("TF_ACC_IMAGES_REPOSITORY must be set for this test")
-	}
 
 	cfg := fmt.Sprintf(`data "zillaforge_images" "test" {
   repository = "%s"
@@ -145,8 +82,7 @@ func TestAccImagesDataSource_RepositoryOnly(t *testing.T) {
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
-			provider.TestAccPreCheck(t)
-			skipIfNoMatchingImages(t, repo, "", "")
+			provider.TestAccPreCheckWithRequirements(t, provider.RequireImageFilterCase("RepositoryOnly"))
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -183,9 +119,6 @@ func TestAccImagesDataSource_RepositoryOnly(t *testing.T) {
 // Expected: Returns matching tags across all repositories.
 func TestAccImagesDataSource_TagOnly(t *testing.T) {
 	tag := os.Getenv("TF_ACC_IMAGES_TAG")
-	if tag == "" {
-		t.Skip("TF_ACC_IMAGES_TAG must be set for this test")
-	}
 
 	cfg := fmt.Sprintf(`data "zillaforge_images" "test" {
   tag = "%s"
@@ -194,8 +127,7 @@ func TestAccImagesDataSource_TagOnly(t *testing.T) {
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
-			provider.TestAccPreCheck(t)
-			skipIfNoMatchingImages(t, "", tag, "")
+			provider.TestAccPreCheckWithRequirements(t, provider.RequireImageFilterCase("TagOnly"))
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -230,8 +162,7 @@ func TestAccImagesDataSource_TagOnly(t *testing.T) {
 func TestAccImagesDataSource_NoFilters(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
-			provider.TestAccPreCheck(t)
-			skipIfNoMatchingImages(t, "", "", "")
+			provider.TestAccPreCheckWithRequirements(t, provider.RequireImages())
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -284,9 +215,6 @@ data "zillaforge_images" "test" {
 func TestAccImagesDataSource_AttributeReference(t *testing.T) {
 	repo := os.Getenv("TF_ACC_IMAGES_REPOSITORY")
 	tag := os.Getenv("TF_ACC_IMAGES_TAG")
-	if repo == "" || tag == "" {
-		t.Skip("TF_ACC_IMAGES_REPOSITORY and TF_ACC_IMAGES_TAG must be set for this test")
-	}
 
 	cfg := fmt.Sprintf(`data "zillaforge_images" "test" {
   repository = "%s"
@@ -305,8 +233,7 @@ output "image_size" {
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
-			provider.TestAccPreCheck(t)
-			skipIfNoMatchingImages(t, repo, tag, "")
+			provider.TestAccPreCheckWithRequirements(t, provider.RequireImageFilterCase("AttributeReference"))
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -352,9 +279,6 @@ output "image_size" {
 // Expected: Returns all tags matching the wildcard pattern.
 func TestAccImagesDataSource_TagPattern_Wildcard(t *testing.T) {
 	pattern := os.Getenv("TF_ACC_IMAGES_TAG_PATTERN")
-	if pattern == "" {
-		t.Skip("TF_ACC_IMAGES_TAG_PATTERN must be set for this test (e.g., 'v1.*' or 'prod-*')")
-	}
 
 	cfg := fmt.Sprintf(`data "zillaforge_images" "test" {
   tag_pattern = "%s"
@@ -363,9 +287,7 @@ func TestAccImagesDataSource_TagPattern_Wildcard(t *testing.T) {
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
-			provider.TestAccPreCheck(t)
-			pattern := os.Getenv("TF_ACC_IMAGES_TAG_PATTERN")
-			skipIfNoMatchingImages(t, "", "", pattern)
+			provider.TestAccPreCheckWithRequirements(t, provider.RequireImageFilterCase("TagPattern_Wildcard"))
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -398,7 +320,7 @@ func TestAccImagesDataSource_TagPattern_NoMatches(t *testing.T) {
 `
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -420,7 +342,7 @@ func TestAccImagesDataSource_NonExistentRepository(t *testing.T) {
 `
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -443,7 +365,7 @@ func TestAccImagesDataSource_MutualExclusivity(t *testing.T) {
 `
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -458,9 +380,6 @@ func TestAccImagesDataSource_MutualExclusivity(t *testing.T) {
 // Expected: Handles tags with valid special characters (-, _, .).
 func TestAccImagesDataSource_SpecialCharacters(t *testing.T) {
 	tag := os.Getenv("TF_ACC_IMAGES_TAG_SPECIAL")
-	if tag == "" {
-		t.Skip("TF_ACC_IMAGES_TAG_SPECIAL must be set for this test (e.g., 'v1.0.0-rc.1' or 'prod_2024-12-15')")
-	}
 
 	cfg := fmt.Sprintf(`data "zillaforge_images" "test" {
   tag = "%s"
@@ -469,8 +388,7 @@ func TestAccImagesDataSource_SpecialCharacters(t *testing.T) {
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
-			provider.TestAccPreCheck(t)
-			skipIfNoMatchingImages(t, "", tag, "")
+			provider.TestAccPreCheckWithRequirements(t, provider.RequireImageFilterCase("SpecialCharacters"))
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{

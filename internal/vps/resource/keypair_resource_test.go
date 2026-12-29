@@ -41,7 +41,7 @@ var keypairInvalidPublicKeyErrorRegex = regexp.MustCompile(
 // T008: Acceptance test - Create keypair with user-provided public key.
 func TestAccKeypairResource_UserProvidedKey(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -72,7 +72,7 @@ resource "zillaforge_keypair" "test" {
 // T009: Acceptance test - Create keypair with system-generated keys.
 func TestAccKeypairResource_SystemGenerated(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -101,7 +101,7 @@ resource "zillaforge_keypair" "test" {
 // T010: Acceptance test - Delete keypair successfully.
 func TestAccKeypairResource_Delete(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -124,7 +124,7 @@ resource "zillaforge_keypair" "test" {
 // T011: Acceptance test - Change immutable fields triggers replacement.
 func TestAccKeypairResource_RequiresReplace(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -161,7 +161,7 @@ resource "zillaforge_keypair" "test" {
 // T012: Acceptance test - Duplicate keypair name returns error.
 func TestAccKeypairResource_DuplicateName(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -197,7 +197,7 @@ resource "zillaforge_keypair" "second" {
 // T013: Acceptance test - Invalid public key format returns error.
 func TestAccKeypairResource_InvalidPublicKey(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -353,7 +353,7 @@ resource "zillaforge_keypair" "test" {
 // T019 test: Update description only (other fields immutable).
 func TestAccKeypairResource_UpdateDescription(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -394,7 +394,7 @@ resource "zillaforge_keypair" "test" {
 // T042: Acceptance test - Import keypair by ID.
 func TestAccKeypairResource_ImportByID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -424,7 +424,7 @@ resource "zillaforge_keypair" "test" {
 // T043: Acceptance test - Imported keypair shows no changes on plan.
 func TestAccKeypairResource_ImportNoChanges(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -460,7 +460,7 @@ resource "zillaforge_keypair" "test" {
 // T044: Acceptance test - Non-existent import ID returns error.
 func TestAccKeypairResource_ImportNonExistent(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -483,7 +483,7 @@ resource "zillaforge_keypair" "test" {
 // T045: Acceptance test - Imported keypair private_key is null.
 func TestAccKeypairResource_ImportPrivateKeyNull(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

@@ -20,7 +20,14 @@ func TestAccServerResource_Basic(t *testing.T) {
 	name := fmt.Sprintf("test-server-basic-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_basic, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -104,7 +111,14 @@ func TestAccServerResource_WithOptions(t *testing.T) {
 	name := fmt.Sprintf("test-server-options-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_withOptions, name, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -170,7 +184,14 @@ func TestAccServerResource_MultiNetwork(t *testing.T) {
 	name := fmt.Sprintf("test-server-multi-net-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_multiNetwork, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(2),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -232,7 +253,14 @@ func TestAccServerResource_SingleNICMultipleSecurityGroups(t *testing.T) {
 	name := fmt.Sprintf("test-server-single-nic-multi-sg-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_singleNICMultiSG, name, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -287,7 +315,14 @@ func TestAccServerResource_Destroy(t *testing.T) {
 	name := fmt.Sprintf("test-server-destroy-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_destroy, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -312,7 +347,14 @@ func TestAccServerResource_ChangeNetworkID(t *testing.T) {
 	var initialNetworkID string
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(2),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -327,12 +369,6 @@ func TestAccServerResource_ChangeNetworkID(t *testing.T) {
 						nid := rs.Primary.Attributes["network_attachment.0.network_id"]
 						if nid == "" {
 							return fmt.Errorf("network_attachment.0.network_id expected to be set")
-						}
-						// If there is only one network in the data source, skip this test (cannot change to a second network)
-						ds, ok := s.RootModule().Resources["data.zillaforge_networks.test"]
-						if !ok || ds.Primary.Attributes["networks.1.id"] == "" {
-							// Use t.Skip here to skip the test early
-							t.Skip("only one network available; skipping TestAccServerResource_ChangeNetworkID")
 						}
 						initialNetworkID = nid
 						return nil
@@ -425,14 +461,21 @@ resource "zillaforge_server" "test" {
 // T042: Acceptance test - Create server with wait_for_active = false.
 // Post-apply refresh is expected to produce an empty (no-op) plan: computed fields may
 // refresh during BUILD/ACTIVE transitions while planned network_attachment state is preserved.
-// Live prerequisites: flavors[0], images[0], networks[0], and security_groups[0] must all exist,
+// Live prerequisites: flavors[0], images[0], and networks[0] must all exist,
 // remain stable across reads, and form a mutually compatible VM creation tuple.
 func TestAccServerResource_WaitForActiveFalse(t *testing.T) {
 	t.Parallel()
 	name := fmt.Sprintf("test-server-async-%d", time.Now().UnixNano()%100000)
-	config := fmt.Sprintf(testAccServerResourceConfig_waitForActiveFalse, name)
+	config := fmt.Sprintf(testAccServerResourceConfig_waitForActiveFalse, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -460,7 +503,9 @@ data "zillaforge_images" "test" {}
 
 data "zillaforge_networks" "test" {}
 
-data "zillaforge_security_groups" "test" {}
+resource "zillaforge_security_group" "sg" {
+  name = "%s-sg"
+}
 
 resource "zillaforge_server" "test" {
   name            = "%s"
@@ -472,7 +517,7 @@ resource "zillaforge_server" "test" {
 
   network_attachment {
     network_id = data.zillaforge_networks.test.networks[0].id
-    security_group_ids = [data.zillaforge_security_groups.test.security_groups[0].id]
+    security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
 `
@@ -483,7 +528,14 @@ func TestAccServerResource_WaitForActiveTrue(t *testing.T) {
 	name := fmt.Sprintf("test-server-wait-active-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_waitForActiveTrue, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -539,7 +591,14 @@ func TestAccServerResource_WaitForActiveDefault(t *testing.T) {
 	name := fmt.Sprintf("test-server-default-wait-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_waitForActiveDefault, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -589,7 +648,14 @@ func TestAccServerResource_WaitForDeletedTrue(t *testing.T) {
 	name := fmt.Sprintf("test-server-wait-deleted-true-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_waitForDeletedTrue, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -637,7 +703,14 @@ func TestAccServerResource_WaitForDeletedFalse(t *testing.T) {
 	name := fmt.Sprintf("test-server-wait-deleted-false-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_waitForDeletedFalse, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -685,7 +758,14 @@ func TestAccServerResource_WaitForDeletedDefault(t *testing.T) {
 	name := fmt.Sprintf("test-server-default-wait-deleted-%d", time.Now().UnixNano()%100000)
 	config := fmt.Sprintf(testAccServerResourceConfig_waitForDeletedDefault, name, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -734,7 +814,14 @@ func TestAccServerResource_UpdateName(t *testing.T) {
 	nameUpdated := fmt.Sprintf("%s-updated", name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -787,7 +874,14 @@ func TestAccServerResource_UpdateDescription(t *testing.T) {
 	name := fmt.Sprintf("test-server-desc-%d", time.Now().UnixNano()%100000)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -841,7 +935,14 @@ func TestAccServerResource_ModifyFlavorPlanTimeReject(t *testing.T) {
 	name := fmt.Sprintf("test-server-flavor-plan-%d", time.Now().UnixNano()%100000)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -881,7 +982,14 @@ func TestAccServerResource_ModifyImagePlanTimeReject(t *testing.T) {
 	name := fmt.Sprintf("test-server-image-plan-%d", time.Now().UnixNano()%100000)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -921,7 +1029,14 @@ func TestAccServerResource_ModifyKeypairPlanTimeReject(t *testing.T) {
 	name := fmt.Sprintf("test-server-keypair-plan-%d", time.Now().UnixNano()%100000)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -966,7 +1081,14 @@ func TestAccServerResource_ModifyPasswordPlanTimeReject(t *testing.T) {
 	name := fmt.Sprintf("test-server-password-plan-%d", time.Now().UnixNano()%100000)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1006,7 +1128,14 @@ func TestAccServerResource_ModifyUserDataPlanTimeReject(t *testing.T) {
 	name := fmt.Sprintf("test-server-userdata-plan-%d", time.Now().UnixNano()%100000)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1109,7 +1238,14 @@ resource "zillaforge_server" "test" {
 `
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1135,7 +1271,14 @@ func TestAccServerResource_UpdateSecurityGroupIDs(t *testing.T) {
 	name := fmt.Sprintf("test-server-sg-%d", time.Now().UnixNano()%100000)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1224,7 +1367,14 @@ func TestAccServerResource_ImportByID(t *testing.T) {
 	config := fmt.Sprintf(testAccServerResourceConfig_forImport, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1282,7 +1432,14 @@ func TestAccServerResource_ImportNoChanges(t *testing.T) {
 	config := fmt.Sprintf(testAccServerResourceConfig_importNoChanges, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1340,7 +1497,14 @@ resource "zillaforge_server" "test" {
 // T052: Acceptance test - Import with invalid ID returns error.
 func TestAccServerResource_ImportInvalidID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1381,7 +1545,14 @@ func TestAccServerResource_FloatingIP_AssociateCreate(t *testing.T) {
 	config := fmt.Sprintf(testAccServerResourceConfig_floatingIPCreate, name, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1436,7 +1607,14 @@ func TestAccServerResource_FloatingIP_AssociateExisting(t *testing.T) {
 	configWith := fmt.Sprintf(testAccServerResourceConfig_floatingIPExisting_with, name, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1518,7 +1696,14 @@ func TestAccServerResource_FloatingIP_Multiple(t *testing.T) {
 	config := fmt.Sprintf(testAccServerResourceConfig_floatingIPMultiple, name, name, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(2),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1584,7 +1769,14 @@ func TestAccServerResource_FloatingIP_Disassociate(t *testing.T) {
 	configWithout := fmt.Sprintf(testAccServerResourceConfig_floatingIPDisassociate_without, name, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1672,7 +1864,14 @@ func TestAccServerResource_FloatingIP_DisassociateIdempotent(t *testing.T) {
 	configWithout := fmt.Sprintf(testAccServerResourceConfig_floatingIPIdempotent, name, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1728,7 +1927,14 @@ func TestAccServerResource_FloatingIP_Swap(t *testing.T) {
 	configWithFip2 := fmt.Sprintf(testAccServerResourceConfig_floatingIPSwap_fip2, name, name, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1827,7 +2033,14 @@ func TestAccServerResource_FloatingIP_SwapNoRecreate(t *testing.T) {
 	var serverID string
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1975,7 +2188,14 @@ func TestAccServerResource_FloatingIP_Import(t *testing.T) {
 	config := fmt.Sprintf(testAccServerResourceConfig_floatingIPImport, name, name, name)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworksWithExternalNetwork(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

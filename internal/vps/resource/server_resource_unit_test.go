@@ -446,3 +446,52 @@ func TestServerResource_PersistPartialCreatedServerState(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveAttachmentPrimary(t *testing.T) {
+	t.Run("omitted primary defaults first attachment to true and others to false", func(t *testing.T) {
+		attachments := []resourcemodels.NetworkAttachmentModel{
+			{NetworkID: types.StringValue("net-1"), Primary: types.BoolUnknown()},
+			{NetworkID: types.StringValue("net-2"), Primary: types.BoolNull()},
+		}
+		hasExplicit := hasExplicitPrimaryAttachment(attachments)
+		if hasExplicit {
+			t.Fatal("expected hasExplicitPrimaryAttachment=false when all primary fields are unset")
+		}
+		if got := resolveAttachmentPrimary(attachments[0], 0, hasExplicit); !got.ValueBool() {
+			t.Fatalf("idx 0 primary = %v, want true", got)
+		}
+		if got := resolveAttachmentPrimary(attachments[1], 1, hasExplicit); got.ValueBool() {
+			t.Fatalf("idx 1 primary = %v, want false", got)
+		}
+	})
+
+	t.Run("explicit primary on second attachment keeps first attachment false", func(t *testing.T) {
+		attachments := []resourcemodels.NetworkAttachmentModel{
+			{NetworkID: types.StringValue("net-1"), Primary: types.BoolUnknown()},
+			{NetworkID: types.StringValue("net-2"), Primary: types.BoolValue(true)},
+		}
+		hasExplicit := hasExplicitPrimaryAttachment(attachments)
+		if !hasExplicit {
+			t.Fatal("expected hasExplicitPrimaryAttachment=true")
+		}
+		if got := resolveAttachmentPrimary(attachments[0], 0, hasExplicit); got.ValueBool() {
+			t.Fatalf("idx 0 primary = %v, want false", got)
+		}
+		if got := resolveAttachmentPrimary(attachments[1], 1, hasExplicit); !got.ValueBool() {
+			t.Fatalf("idx 1 primary = %v, want true", got)
+		}
+	})
+
+	t.Run("explicit false on first attachment is preserved", func(t *testing.T) {
+		attachments := []resourcemodels.NetworkAttachmentModel{
+			{NetworkID: types.StringValue("net-1"), Primary: types.BoolValue(false)},
+		}
+		hasExplicit := hasExplicitPrimaryAttachment(attachments)
+		if hasExplicit {
+			t.Fatal("expected hasExplicitPrimaryAttachment=false")
+		}
+		if got := resolveAttachmentPrimary(attachments[0], 0, hasExplicit); got.ValueBool() {
+			t.Fatalf("idx 0 primary = %v, want false", got)
+		}
+	})
+}

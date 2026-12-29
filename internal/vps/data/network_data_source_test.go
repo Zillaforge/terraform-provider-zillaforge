@@ -15,7 +15,7 @@ import (
 // T035: Test basic networks query without filters.
 func TestAccNetworkDataSource_basic(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -36,7 +36,7 @@ data "zillaforge_networks" "test" {}
 // T036: Test name filter with exact match.
 func TestAccNetworkDataSource_nameFilter(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -61,7 +61,7 @@ data "zillaforge_networks" "test" {
 // T037: Test status filter.
 func TestAccNetworkDataSource_statusFilter(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -86,7 +86,7 @@ data "zillaforge_networks" "test" {
 // T038: Test multiple filters with AND logic.
 func TestAccNetworkDataSource_multipleFilters(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -113,7 +113,7 @@ data "zillaforge_networks" "test" {
 // T039: Test empty results when no matches found.
 func TestAccNetworkDataSource_emptyResults(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -139,7 +139,7 @@ data "zillaforge_networks" "test" {
 // T040: Test API authentication error.
 func TestAccNetworkDataSource_apiAuthError(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -164,7 +164,7 @@ func TestAccNetworkDataSource_apiErrorHandling(t *testing.T) {
 	endpoint := startAcceptAndCloseLoopbackServer(t)
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

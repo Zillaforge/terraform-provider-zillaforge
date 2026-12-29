@@ -16,7 +16,7 @@ import (
 // T010: Acceptance test - Create security group with ingress rules.
 func TestAccSecurityGroup_CreateIngress(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -49,7 +49,7 @@ resource "zillaforge_security_group" "web" {
 // T011: Acceptance test - Create security group with egress rules.
 func TestAccSecurityGroup_CreateEgress(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -82,7 +82,7 @@ resource "zillaforge_security_group" "egress" {
 // T012: Acceptance test - Update security group description (in-place).
 func TestAccSecurityGroup_UpdateDescription(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -121,7 +121,7 @@ resource "zillaforge_security_group" "update" {
 // T013: Acceptance test - Add rules to existing security group.
 func TestAccSecurityGroup_AddRules(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -176,7 +176,7 @@ resource "zillaforge_security_group" "add" {
 // T014: Acceptance test - Remove rules from security group.
 func TestAccSecurityGroup_RemoveRules(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -230,7 +230,7 @@ resource "zillaforge_security_group" "remove" {
 // T015: Acceptance test - Modify rule attributes (replace rule).
 func TestAccSecurityGroup_ModifyRule(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -276,7 +276,7 @@ resource "zillaforge_security_group" "modify" {
 // T016: Acceptance test - Delete security group (not attached).
 func TestAccSecurityGroup_Delete(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -302,7 +302,14 @@ func TestAccSecurityGroup_DeleteBlockedWhenAttached(t *testing.T) {
 	config2 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlockedServerOnly, name)
 	config3 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlockedCleanup, name)
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck: func() {
+			provider.TestAccPreCheckWithRequirements(t,
+				provider.RequireFlavors(),
+				provider.RequireVolumeTypes(),
+				provider.RequireImages(),
+				provider.RequireNetworks(1),
+			)
+		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			// Step 1: Create security group and server with security group attached
@@ -331,7 +338,7 @@ func TestAccSecurityGroup_DeleteBlockedWhenAttached(t *testing.T) {
 // T018: Acceptance test - ForceNew on name change.
 func TestAccSecurityGroup_RequiresReplaceOnNameChange(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -367,7 +374,7 @@ resource "zillaforge_security_group" "rename" {
 // T055: Acceptance test - Import security group by ID.
 func TestAccSecurityGroup_ImportByID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -403,7 +410,7 @@ resource "zillaforge_security_group" "test" {
 // T056: Acceptance test - Plan after import shows no changes (matching config).
 func TestAccSecurityGroup_ImportNoChanges(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -459,7 +466,7 @@ resource "zillaforge_security_group" "test" {
 // T057: Acceptance test - Plan after import detects drift (config mismatch).
 func TestAccSecurityGroup_ImportDetectsDrift(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -522,7 +529,7 @@ resource "zillaforge_security_group" "test" {
 // T058: Acceptance test - Error on invalid import ID format.
 func TestAccSecurityGroup_ImportInvalidID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -550,7 +557,7 @@ resource "zillaforge_security_group" "test" {
 // Acceptance test - Reject explicit declaration of VPS system-managed egress rules.
 func TestAccSecurityGroup_RejectSystemEgressRules(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

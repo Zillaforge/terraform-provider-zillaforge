@@ -10,6 +10,7 @@ import (
 
 	cloudsdk "github.com/Zillaforge/cloud-sdk"
 	networksmodels "github.com/Zillaforge/cloud-sdk/models/vps/networks"
+	networksclient "github.com/Zillaforge/cloud-sdk/modules/vps/networks"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/model"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -30,6 +31,8 @@ func ListNetworksWithSDK(ctx context.Context, projectClient *cloudsdk.ProjectCli
 	if err != nil {
 		return nil, fmt.Errorf("sdk Network List() error: %w", err)
 	}
+	// Deterministic sort: by id asc.
+	SortNetworksDeterministic(networkList)
 	results := []model.NetworkModel{}
 	for _, nr := range networkList {
 		// Apply exact name filter: if provided and mismatched -> skip
@@ -48,14 +51,20 @@ func ListNetworksWithSDK(ctx context.Context, projectClient *cloudsdk.ProjectCli
 		}
 		results = append(results, nm)
 	}
-	// Deterministic sort: by id asc.
-	sortNetworksDeterministic(results)
 	return results, nil
 }
 
-// sortNetworksDeterministic sorts networks by id asc (deterministic).
-func sortNetworksDeterministic(results []model.NetworkModel) {
+// SortNetworksDeterministic sorts SDK network resources by ID ascending (deterministic),
+// matching the ordering exposed by the zillaforge_networks data source.
+func SortNetworksDeterministic(results []*networksclient.NetworkResource) {
 	sort.SliceStable(results, func(i, j int) bool {
-		return results[i].ID.ValueString() < results[j].ID.ValueString()
+		return networkResourceID(results[i]) < networkResourceID(results[j])
 	})
+}
+
+func networkResourceID(nr *networksclient.NetworkResource) string {
+	if nr == nil || nr.Network == nil {
+		return ""
+	}
+	return nr.Network.ID
 }

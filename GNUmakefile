@@ -28,13 +28,25 @@ test:
 # Example: make testacc PARALLEL=4
 # Use TESTARGS to pass additional `go test` flags, for example:
 #   make testacc TESTARGS='-run=TestAccImagesDataSource' PARALLEL=1
+# Note: Make expands single `$` in recipes; double trailing `$` as `$$`, e.g.:
+#   make testacc TESTARGS='-run=^TestAccKeypairResource_basic$$'
 TESTARGS ?=
+
+testacc-precheck:
+	ZILLAFORGE_PRECHECK_GATE=1 TF_ACC=1 go test -run='^TestAccFullSuitePreCheck$$' -count=1 -v ./internal/provider/
 
 testacc:
 	@echo "Running acceptance tests with -parallel=$(PARALLEL)"; \
-	TF_ACC=1 go test -coverprofile=coverage.out --count 1 -v -cover -timeout 120m -failfast \
-	-parallel $(PARALLEL) \
-	./... $(TESTARGS)
+	if scripts/test_has_run.sh $(TESTARGS); then \
+		TF_ACC=1 go test -coverprofile=coverage.out --count 1 -v -cover -timeout 120m -failfast -parallel $(PARALLEL) ./... $(TESTARGS); \
+	else \
+		rc=$$?; \
+		if [ $$rc -eq 2 ]; then \
+			echo "error: -run flag requires a non-empty argument" >&2; \
+			exit 2; \
+		fi; \
+		$(MAKE) testacc-precheck && TF_ACC=1 go test -coverprofile=coverage.out --count 1 -v -cover -timeout 120m -failfast -parallel $(PARALLEL) ./... $(TESTARGS); \
+	fi
 
 coverage: testacc
 	@go tool cover -html=coverage.out -o coverage.html
@@ -53,4 +65,4 @@ verification_apply:
 verification_destroy:
 	terraform -chdir=./examples/verification destroy -auto-approve
 
-.PHONY: fmt lint test testacc build install generate verification_plan verification_apply verification_destroy
+.PHONY: fmt lint test testacc testacc-precheck build install generate verification_plan verification_apply verification_destroy

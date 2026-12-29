@@ -497,6 +497,25 @@ func persistPartialCreatedServerState(
 	return persistDiags
 }
 
+func hasExplicitPrimaryAttachment(attachments []resourcemodels.NetworkAttachmentModel) bool {
+	for _, att := range attachments {
+		if !att.Primary.IsNull() && !att.Primary.IsUnknown() && att.Primary.ValueBool() {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAttachmentPrimary(att resourcemodels.NetworkAttachmentModel, idx int, hasExplicitPrimary bool) types.Bool {
+	if !att.Primary.IsNull() && !att.Primary.IsUnknown() {
+		return att.Primary
+	}
+	if !hasExplicitPrimary && idx == 0 {
+		return types.BoolValue(true)
+	}
+	return types.BoolValue(false)
+}
+
 func isExplicitlyEmptyList(ctx context.Context, list types.List) bool {
 	if list.IsNull() || list.IsUnknown() {
 		return false
@@ -1106,13 +1125,7 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 
 		networkAttachmentAttrTypes := helper.NetworkAttachmentAttrTypes()
 
-		hasExplicitPrimary := false
-		for _, p := range planNetworkAttachments {
-			if !p.Primary.IsNull() && !p.Primary.IsUnknown() && p.Primary.ValueBool() {
-				hasExplicitPrimary = true
-				break
-			}
-		}
+		hasExplicitPrimary := hasExplicitPrimaryAttachment(planNetworkAttachments)
 
 		ordered := make([]attr.Value, 0, len(planNetworkAttachments))
 		for idx, p := range planNetworkAttachments {
@@ -1129,12 +1142,7 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 				if !p.IPAddress.IsNull() && !p.IPAddress.IsUnknown() {
 					ipAddress = p.IPAddress
 				}
-				primary := types.BoolValue(false)
-				if !p.Primary.IsNull() && !p.Primary.IsUnknown() {
-					primary = p.Primary
-				} else if !hasExplicitPrimary && idx == 0 {
-					primary = types.BoolValue(true)
-				}
+				primary := resolveAttachmentPrimary(p, idx, hasExplicitPrimary)
 				sgList := types.ListNull(types.StringType)
 				if !p.SecurityGroupIDs.IsNull() && !p.SecurityGroupIDs.IsUnknown() {
 					sgList = p.SecurityGroupIDs
@@ -1201,7 +1209,7 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 			attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 				"network_id":         types.StringValue(nid),
 				"ip_address":         ipAddress,
-				"primary":            types.BoolValue(p.Primary.ValueBool()),
+				"primary":            resolveAttachmentPrimary(p, idx, hasExplicitPrimary),
 				"security_group_ids": sgList,
 				"floating_ip_id":     floatingIPID,
 				"floating_ip":        floatingIPAddress,
@@ -2848,9 +2856,10 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 				createdNetworks[nc.NetworkID] = struct{}{}
 			}
 			nextDefaults := make(map[string]defaultSGState)
+			hasExplicitPrimary := hasExplicitPrimaryAttachment(planNetworkAttachments)
 
 			ordered := make([]attr.Value, 0, len(planNetworkAttachments))
-			for _, p := range planNetworkAttachments {
+			for idx, p := range planNetworkAttachments {
 				nid := p.NetworkID.ValueString()
 				nic := nicMap[nid]
 				if nic == nil {
@@ -2966,7 +2975,7 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 				attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 					"network_id":         types.StringValue(nid),
 					"ip_address":         ipAddress,
-					"primary":            types.BoolValue(p.Primary.ValueBool()),
+					"primary":            resolveAttachmentPrimary(p, idx, hasExplicitPrimary),
 					"security_group_ids": sgList,
 					"floating_ip_id":     floatingIPID,
 					"floating_ip":        floatingIPAddress,

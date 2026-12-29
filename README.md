@@ -93,3 +93,36 @@ In order to run the full suite of Acceptance tests, run `make testacc`.
 ```shell
 make testacc
 ```
+
+### Acceptance Test Precheck
+
+`make testacc` and `make testacc-precheck` use a shared three-stage precheck engine to catch missing configuration or cloud prerequisites in one aggregated report before live resources are created:
+
+1. **Stage 1 — Local Configuration (no network I/O):** Validates `ZILLAFORGE_API_KEY` (JWT `header.payload.signature`), mutual exclusivity of `ZILLAFORGE_PROJECT_ID` and `ZILLAFORGE_PROJECT_SYS_CODE`, `ZILLAFORGE_REGION` (defaults to `legacy`; valid values: `legacy`, `ai-cloud`, `ai-trust`), and explicit `ZILLAFORGE_API_ENDPOINT` / `ZILLAFORGE_IDENTITY_ENDPOINT` URLs, aggregating all local input errors before resolving endpoints or issuing any SDK request.
+2. **Stage 2 — Project Connectivity:** Initializes the SDK client with resolved endpoints and verifies project access via `Project()`.
+3. **Stage 3 — Cloud Prerequisites (read-only `List` calls):** Validates flavors (`>= 1`), volume types (`>= 1`), VRM images (`sorted[0]` status `active`/`available`), networks (`sorted[0..N-1]` sorted by ID ascending each `ACTIVE`), and external-network router wiring (`router_id` + `extnetwork_id`/`extnetwork`) for floating-IP-binding fixtures. SDK transport/API errors are reported as fetch failures rather than zero counts. Successful `List` results (including empty lists) are cached per `(project, endpoints, prerequisite)` within a `go test` package process; fetch errors are not cached.
+
+#### Full-Suite Gate (`ZILLAFORGE_PRECHECK_GATE`) and `-run` Argv Inspection
+
+- `make testacc-precheck` runs `TestAccFullSuitePreCheck` with `ZILLAFORGE_PRECHECK_GATE=1`, validating the full prerequisite set and failing fast (`t.Fatalf`) even when credentials are absent.
+- Generic `TF_ACC=1 go test ./internal/provider/` invocations (such as CI without credentials) leave `ZILLAFORGE_PRECHECK_GATE` unset, so `TestAccFullSuitePreCheck` skips and existing skip behavior is preserved.
+- `make testacc` inspects `TESTARGS` via `scripts/test_has_run.sh` (argv-accurate scanning that stops at `-args`/`--args`/`--`, distinguishes boolean flags like `-v` from valued flags like `-coverprofile`, and exits `2` on bare/empty `-run`):
+  - Without a `-run` filter, `make testacc` runs `make testacc-precheck` once before starting the suite.
+  - With a valid `-run` filter, the full-suite gate is bypassed and each selected test validates only its own declared `TestAccPreCheckWithRequirements(...)` prerequisites.
+  - Because Make expands single `$` in recipes, escape trailing `$` as `$$`:
+
+```shell
+# Run full precheck gate only
+make testacc-precheck
+
+# Run a targeted acceptance test (bypasses full-suite gate)
+make testacc TESTARGS='-run=^TestAccKeypairResource_UserProvidedKey$$' PARALLEL=1
+```
+
+#### Optional `TF_ACC_IMAGES_*` Image-Filter Variables
+
+`TF_ACC_IMAGES_REPOSITORY`, `TF_ACC_IMAGES_TAG`, `TF_ACC_IMAGES_TAG_PATTERN`, and `TF_ACC_IMAGES_TAG_SPECIAL` are optional:
+
+- When unset, the full-suite precheck emits an informational `[i]` notice with the dynamically computed count of filtered image tests that will skip (derived from `internal/acceptancetest.FilteredImageTests`) and does not fail.
+- When set, each applicable test validates the exact intersection it queries: repo+tag tests (`RepositoryAndTag`, `AttributeReference`) require the specified tag to exist as `active`/`available` within the specified repository (not merely each existing separately), and `TF_ACC_IMAGES_TAG_PATTERN` must be a valid `filepath.Match` glob matching at least one `active`/`available` tag.
+- Targeted `-run` runs validate only the `TF_ACC_IMAGES_*` variable(s) declared by the targeted test.

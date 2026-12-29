@@ -13,7 +13,7 @@ import (
 // T024: Acceptance test - Query all floating IPs without filters.
 func TestAccFloatingIPsDataSource_All(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -40,7 +40,7 @@ data "zillaforge_floating_ips" "all" {
 // T032: Acceptance test - Filter floating IPs by ID.
 func TestAccFloatingIPsDataSource_FilterByID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -77,7 +77,7 @@ data "zillaforge_floating_ips" "by_id" {
 // T033: Acceptance test - Filter floating IPs by name.
 func TestAccFloatingIPsDataSource_FilterByName(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -110,7 +110,7 @@ data "zillaforge_floating_ips" "by_name" {
 // T034: Acceptance test - Filter floating IPs by IP address.
 func TestAccFloatingIPsDataSource_FilterByIPAddress(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -147,7 +147,7 @@ data "zillaforge_floating_ips" "by_ip" {
 // T035: Acceptance test - Filter floating IPs by status.
 func TestAccFloatingIPsDataSource_FilterByStatus(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -181,7 +181,7 @@ data "zillaforge_floating_ips" "by_status" {
 // T036: Acceptance test - Filter with multiple conditions (AND logic).
 func TestAccFloatingIPsDataSource_MultipleFilters(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -221,7 +221,7 @@ data "zillaforge_floating_ips" "multi" {
 // T037: Acceptance test - Filter with no matches returns empty list.
 func TestAccFloatingIPsDataSource_NoMatches(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

@@ -15,7 +15,7 @@ import (
 // T034: Acceptance test - Query security group by name.
 func TestAccSecurityGroupsDataSource_ByName(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -57,7 +57,7 @@ data "zillaforge_security_groups" "by_name" {
 // T035: Acceptance test - Query security group by ID.
 func TestAccSecurityGroupsDataSource_ByID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -95,7 +95,7 @@ data "zillaforge_security_groups" "by_id" {
 // T036: Acceptance test - Error when querying non-existent name (returns empty list).
 func TestAccSecurityGroupsDataSource_NonExistentName(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -118,7 +118,7 @@ data "zillaforge_security_groups" "non_existent" {
 // T037: Acceptance test - List all security groups (no filters).
 func TestAccSecurityGroupsDataSource_ListAll(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -162,7 +162,7 @@ data "zillaforge_security_groups" "all" {
 // T038: Acceptance test - Error when both name and ID filters specified.
 func TestAccSecurityGroupsDataSource_BothFiltersError(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
@@ -189,7 +189,7 @@ data "zillaforge_security_groups" "both" {
 // T039: Acceptance test - Verify all rule attributes returned.
 func TestAccSecurityGroupsDataSource_AllRuleAttributes(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheck(t) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{

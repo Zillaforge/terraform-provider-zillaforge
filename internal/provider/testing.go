@@ -4,7 +4,6 @@
 package provider
 
 import (
-	"os"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -30,14 +29,9 @@ var TestAccProtoV6ProviderFactoriesWithEcho = map[string]func() (tfprotov6.Provi
 	"echo":       echoprovider.NewProviderServer(),
 }
 
-// TestAccPreCheck runs pre-check validation before acceptance tests.
-// This is exported for use in other test packages (e.g., vps_test).
+// TestAccPreCheck runs auth and project connectivity pre-check validation before acceptance tests.
+// This is exported as an alias to TestAccPreCheckWithRequirements(t) for auth-only tests.
 func TestAccPreCheck(t *testing.T) {
-	apiKey := os.Getenv("ZILLAFORGE_API_KEY")
-	projectID := os.Getenv("ZILLAFORGE_PROJECT_ID")
-	projectSys := os.Getenv("ZILLAFORGE_PROJECT_SYS_CODE")
-
-	if apiKey == "" || (projectID == "" && projectSys == "") {
-		t.Skip("Zillaforge API credentials or project not configured; skipping acceptance test")
-	}
+	t.Helper()
+	TestAccPreCheckWithRequirements(t)
 }

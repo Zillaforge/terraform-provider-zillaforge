@@ -13,9 +13,30 @@ import (
 
 	"github.com/Zillaforge/cloud-sdk/models/vrm/common"
 	vrm "github.com/Zillaforge/cloud-sdk/modules/vrm/core"
+	vrmrepos "github.com/Zillaforge/cloud-sdk/modules/vrm/repositories"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
+
+func listRepositoriesSafe(ctx context.Context, vrmClient *vrm.Client) (repos []*vrmrepos.RepositoryResource, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			repos = nil
+			err = fmt.Errorf("malformed VRM repositories response (SDK panic: %v)", r)
+		}
+	}()
+
+	repos, err = vrmClient.Repositories().List(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list repositories: %w", err)
+	}
+	for i, r := range repos {
+		if r == nil || r.Repository == nil {
+			return nil, fmt.Errorf("malformed VRM repositories response: entry %d is null", i)
+		}
+	}
+	return repos, nil
+}
 
 // listAllTags retrieves all tags from the VRM API (project-wide).
 func ListAllTags(ctx context.Context, vrmClient *vrm.Client) ([]*common.Tag, error) {
@@ -29,34 +50,43 @@ func ListAllTags(ctx context.Context, vrmClient *vrm.Client) ([]*common.Tag, err
 	return tags, nil
 }
 
-// listTagsForRepository retrieves tags for a specific repository (FR-022 optimization).
+// ListTagsForRepository retrieves tags for a specific repository (FR-022 optimization).
 func ListTagsForRepository(ctx context.Context, vrmClient *vrm.Client, repoName string) ([]*common.Tag, error) {
-	// vrmClient := d.client.VRM()
+	return ListTagsForRepositoryWithFallback(ctx, vrmClient, repoName, func(ctx context.Context) ([]*common.Tag, error) {
+		return ListAllTags(ctx, vrmClient)
+	})
+}
 
+// ListTagsForRepositoryWithFallback retrieves tags for a specific repository and,
+// when the repository is absent from Repositories().List(), delegates the project-wide
+// tag scan to fallbackListAll (allowing callers such as the precheck engine to reuse
+// a cached project-wide tags result).
+func ListTagsForRepositoryWithFallback(
+	ctx context.Context,
+	vrmClient *vrm.Client,
+	repoName string,
+	fallbackListAll func(context.Context) ([]*common.Tag, error),
+) ([]*common.Tag, error) {
 	// List repositories to find the one matching the name
-	repos, err := vrmClient.Repositories().List(ctx, nil)
+	repos, err := listRepositoriesSafe(ctx, vrmClient)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list repositories: %w", err)
+		return nil, err
 	}
 
 	// Log repository names for debugging acceptance test mismatch
 	var repoNames []string
+	var repoID string
 	for _, r := range repos {
 		repoNames = append(repoNames, r.Repository.Name)
+		if repoID == "" && r.Repository.Name == repoName {
+			repoID = r.Repository.ID
+		}
 	}
 	tflog.Debug(ctx, "Repositories found for project", map[string]interface{}{
 		"count":     len(repos),
 		"names":     repoNames,
 		"requested": repoName,
 	})
-
-	var repoID string
-	for _, r := range repos {
-		if r.Repository.Name == repoName {
-			repoID = r.Repository.ID
-			break
-		}
-	}
 
 	// FR-007: If repository not found in Repositories().List(), fall back to
 	// scanning all project tags for matching repository name. This ensures
@@ -67,14 +97,23 @@ func ListTagsForRepository(ctx context.Context, vrmClient *vrm.Client, repoName 
 			"repository": repoName,
 		})
 
+		if fallbackListAll == nil {
+			fallbackListAll = func(ctx context.Context) ([]*common.Tag, error) {
+				return ListAllTags(ctx, vrmClient)
+			}
+		}
+
 		// Project-wide tag listing fallback
-		tags, err := vrmClient.Tags().List(ctx, nil)
+		tags, err := fallbackListAll(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list tags during fallback for repository %s: %w", repoName, err)
 		}
 
 		var fallback []*common.Tag
-		for _, t := range tags {
+		for i, t := range tags {
+			if t == nil {
+				return nil, fmt.Errorf("malformed VRM tags response (repository=%s fallback): entry %d is null", repoName, i)
+			}
 			if t.Repository != nil && t.Repository.Name == repoName {
 				fallback = append(fallback, t)
 			}
@@ -139,6 +178,9 @@ func FilterTags(ctx context.Context, tags []*common.Tag, data resourcemodels.Ima
 // sortTagsDeterministic sorts tags by repository_name asc, then tag_name asc (FR-015).
 func SortTagsDeterministic(tags []*common.Tag) {
 	sort.SliceStable(tags, func(i, j int) bool {
+		if tags[i] == nil || tags[j] == nil {
+			return tags[i] != nil
+		}
 		if tags[i].Repository != nil && tags[j].Repository != nil {
 			if tags[i].Repository.Name != tags[j].Repository.Name {
 				return tags[i].Repository.Name < tags[j].Repository.Name
