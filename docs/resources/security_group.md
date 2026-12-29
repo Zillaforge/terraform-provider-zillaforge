@@ -3,12 +3,12 @@
 page_title: "zillaforge_security_group Resource - zillaforge"
 subcategory: ""
 description: |-
-  Manages security groups for VPS instances in ZillaForge. Security groups act as stateful virtual firewalls that control inbound and outbound traffic using protocol, port, and CIDR-based rules. Multiple security groups can be attached to a single instance, with rules evaluated using union logic (most permissive wins).
+  Manages security groups for VPS instances in ZillaForge. Security groups act as stateful virtual firewalls that control inbound and outbound traffic using protocol, port, and CIDR-based rules. Multiple security groups can be attached to a single instance, with rules evaluated using union logic (most permissive wins). ZillaForge VPS automatically creates and protects two mandatory IPv4 system-managed egress rules on every security group: cloud-init metadata (tcp port 80 to 169.254.169.254/32) and DHCP (udp ports 67-68 to 0.0.0.0/0). These system-managed rules are excluded from zillaforge_security_group state and must not be declared in egress_rule blocks.
 ---
 
 # zillaforge_security_group (Resource)
 
-Manages security groups for VPS instances in ZillaForge. Security groups act as stateful virtual firewalls that control inbound and outbound traffic using protocol, port, and CIDR-based rules. Multiple security groups can be attached to a single instance, with rules evaluated using union logic (most permissive wins).
+Manages security groups for VPS instances in ZillaForge. Security groups act as stateful virtual firewalls that control inbound and outbound traffic using protocol, port, and CIDR-based rules. Multiple security groups can be attached to a single instance, with rules evaluated using union logic (most permissive wins). ZillaForge VPS automatically creates and protects two mandatory IPv4 system-managed egress rules on every security group: cloud-init metadata (`tcp` port `80` to `169.254.169.254/32`) and DHCP (`udp` ports `67-68` to `0.0.0.0/0`). These system-managed rules are excluded from `zillaforge_security_group` state and must not be declared in `egress_rule` blocks.
 
 ## Example Usage
 
@@ -177,7 +177,7 @@ output "web_sg_id" {
 ### Optional
 
 - `description` (String) Optional description providing context about the security group's purpose. This attribute can be updated in-place without recreating the resource.
-- `egress_rule` (Block List) Outbound firewall rules that control traffic FROM instances attached to this security group. Rules specify allowed destination traffic by protocol, port range, and destination CIDR block. Empty list denies all outbound traffic. (see [below for nested schema](#nestedblock--egress_rule))
+- `egress_rule` (Block List) Outbound firewall rules that control traffic FROM instances attached to this security group. Rules specify allowed destination traffic by protocol, port range, and destination CIDR block. An empty list denies all outbound traffic except for the two mandatory IPv4 VPS system-managed egress rules automatically maintained by VPS: cloud-init metadata (`tcp` port `80` to `169.254.169.254/32`) and DHCP (`udp` ports `67-68` to `0.0.0.0/0`). Do not declare these two system-managed rules in `egress_rule` blocks; they are excluded from resource state and rejected during validation. (see [below for nested schema](#nestedblock--egress_rule))
 - `ingress_rule` (Block List) Inbound firewall rules that control traffic TO instances attached to this security group. Rules specify allowed source traffic by protocol, port range, and source CIDR block. Empty list denies all inbound traffic (secure by default). (see [below for nested schema](#nestedblock--ingress_rule))
 
 ### Read-Only
