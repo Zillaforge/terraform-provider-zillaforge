@@ -126,3 +126,10 @@ make testacc TESTARGS='-run=^TestAccKeypairResource_UserProvidedKey$$' PARALLEL=
 - When unset, the full-suite precheck emits an informational `[i]` notice with the dynamically computed count of filtered image tests that will skip (derived from `internal/acceptancetest.FilteredImageTests`) and does not fail.
 - When set, each applicable test validates the exact intersection it queries: repo+tag tests (`RepositoryAndTag`, `AttributeReference`) require the specified tag to exist as `active`/`available` within the specified repository (not merely each existing separately), and `TF_ACC_IMAGES_TAG_PATTERN` must be a valid `filepath.Match` glob matching at least one `active`/`available` tag.
 - Targeted `-run` runs validate only the `TF_ACC_IMAGES_*` variable(s) declared by the targeted test.
+
+#### Optional `TF_ACC_VOLUME_EXTEND_IN_USE` Variable
+
+Extending an attached (`in-use`) volume depends on whether the target storage backend supports online volume extension:
+
+- `TestAccVolumeAttachmentResource_ExtendInUse` is skipped by default unless `TF_ACC_VOLUME_EXTEND_IN_USE=1` is set in the environment.
+- Set `TF_ACC_VOLUME_EXTEND_IN_USE=1` when running acceptance tests against an environment whose storage backend supports extending in-use volumes.

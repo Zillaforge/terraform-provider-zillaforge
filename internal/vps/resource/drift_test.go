@@ -28,6 +28,7 @@ import (
 	keypairsmodels "github.com/Zillaforge/cloud-sdk/models/vps/keypairs"
 	sgmodels "github.com/Zillaforge/cloud-sdk/models/vps/securitygroups"
 	servermodels "github.com/Zillaforge/cloud-sdk/models/vps/servers"
+	volumesmodels "github.com/Zillaforge/cloud-sdk/models/vps/volumes"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/provider"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/helper"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -89,33 +90,67 @@ type recordedRequest struct {
 	Body   string
 }
 
+type mockVolumeTransition struct {
+	createPending         bool
+	createRemaining       int
+	extendPending         bool
+	extendStatusRemaining int
+	extendSizeRemaining   int
+	extendTargetSize      int
+	extendFinalStatus     volumesmodels.VolumeStatus
+	attachPending         bool
+	attachServerID        string
+	attachServerName      string
+	attachVisRemaining    int
+	attachStatusRemaining int
+	detachPending         bool
+	detachServerID        string
+	detachRemaining       int
+	deletePending         bool
+	deleteRemaining       int
+}
+
 type mockVPSAPI struct {
 	t      *testing.T
 	server *httptest.Server
 
-	mu              sync.Mutex
-	seq             int
-	servers         map[string]*servermodels.Server
-	serverNICs      map[string][]*servermodels.ServerNIC
-	floatingIPs     map[string]*floatingipmodels.FloatingIP
-	keypairs        map[string]*keypairsmodels.Keypair
-	securityGroups  map[string]*sgmodels.SecurityGroup
-	requests        []recordedRequest
-	override        func(w http.ResponseWriter, r *http.Request) bool
-	createStatus    servermodels.ServerStatus
-	createEmptyNICs bool
+	mu                               sync.Mutex
+	seq                              int
+	servers                          map[string]*servermodels.Server
+	serverNICs                       map[string][]*servermodels.ServerNIC
+	floatingIPs                      map[string]*floatingipmodels.FloatingIP
+	keypairs                         map[string]*keypairsmodels.Keypair
+	securityGroups                   map[string]*sgmodels.SecurityGroup
+	volumes                          map[string]*volumesmodels.Volume
+	volumeOps                        map[string]*mockVolumeTransition
+	volumeHasSnapshots               map[string]bool
+	volumeCreateDelayPolls           int
+	volumeExtendStatusDelayPolls     int
+	volumeExtendSizeDelayPolls       int
+	volumeAttachVisibilityDelayPolls int
+	volumeAttachStatusDelayPolls     int
+	volumeDetachDelayPolls           int
+	volumeDeleteDelayPolls           int
+	volumeRejectInUseExtend          bool
+	requests                         []recordedRequest
+	override                         func(w http.ResponseWriter, r *http.Request) bool
+	createStatus                     servermodels.ServerStatus
+	createEmptyNICs                  bool
 }
 
 func newMockVPSAPI(t *testing.T) *mockVPSAPI {
 	t.Helper()
 	m := &mockVPSAPI{
-		t:              t,
-		servers:        make(map[string]*servermodels.Server),
-		serverNICs:     make(map[string][]*servermodels.ServerNIC),
-		floatingIPs:    make(map[string]*floatingipmodels.FloatingIP),
-		keypairs:       make(map[string]*keypairsmodels.Keypair),
-		securityGroups: make(map[string]*sgmodels.SecurityGroup),
-		createStatus:   servermodels.ServerStatusActive,
+		t:                  t,
+		servers:            make(map[string]*servermodels.Server),
+		serverNICs:         make(map[string][]*servermodels.ServerNIC),
+		floatingIPs:        make(map[string]*floatingipmodels.FloatingIP),
+		keypairs:           make(map[string]*keypairsmodels.Keypair),
+		securityGroups:     make(map[string]*sgmodels.SecurityGroup),
+		volumes:            make(map[string]*volumesmodels.Volume),
+		volumeOps:          make(map[string]*mockVolumeTransition),
+		volumeHasSnapshots: make(map[string]bool),
+		createStatus:       servermodels.ServerStatusActive,
 	}
 	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
 	t.Cleanup(m.server.Close)
@@ -250,6 +285,8 @@ func (m *mockVPSAPI) handle(w http.ResponseWriter, r *http.Request) {
 		m.handleKeypairsLocked(w, r, parts, bodyBytes)
 	case "security_groups":
 		m.handleSecurityGroupsLocked(w, r, parts, bodyBytes)
+	case "volumes":
+		m.handleVolumesLocked(w, r, parts, bodyBytes)
 	default:
 		writeVPSNotFound(w, "unknown resource: "+parts[0])
 	}
@@ -437,7 +474,391 @@ func (m *mockVPSAPI) handleServersLocked(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	// GET /servers/{id}/volumes
+	if len(parts) == 3 && parts[2] == "volumes" && r.Method == http.MethodGet {
+		srvID := parts[1]
+		disks := make([]*servermodels.ServerVolume, 0)
+		if _, ok := m.servers[srvID]; ok {
+			ids := make([]string, 0, len(m.volumes))
+			for id := range m.volumes {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				v := m.volumes[id]
+				for _, att := range v.Attachments {
+					if att.ID == srvID {
+						cp := cloneMockVolume(v)
+						disks = append(disks, &servermodels.ServerVolume{
+							System:   false,
+							VolumeID: v.ID,
+							Device:   "/dev/vdb",
+							Volume:   cp,
+						})
+						break
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, servermodels.ServerVolumesResponse{Disks: disks})
+		return
+	}
+
+	// POST /servers/{id}/volumes/{volID} and DELETE /servers/{id}/volumes/{volID}
+	if len(parts) == 4 && parts[2] == "volumes" {
+		srvID := parts[1]
+		volID := parts[3]
+		srv, srvOK := m.servers[srvID]
+		if !srvOK {
+			writeVPSNotFound(w, "server not found")
+			return
+		}
+		vol, volOK := m.volumes[volID]
+		if !volOK {
+			writeVPSNotFound(w, "volume not found")
+			return
+		}
+		switch r.Method {
+		case http.MethodPost:
+			if !strings.EqualFold(string(vol.Status), string(volumesmodels.VolumeStatusAvailable)) || len(vol.Attachments) > 0 {
+				writeVPSError(w, http.StatusConflict, 15000009, "volume must be available to attach")
+				return
+			}
+			if m.volumeAttachVisibilityDelayPolls == 0 && m.volumeAttachStatusDelayPolls == 0 {
+				vol.Attachments = append(vol.Attachments, vpscommon.IDName{ID: srvID, Name: srv.Name})
+				vol.Status = volumesmodels.VolumeStatusInUse
+			} else {
+				op := m.ensureVolumeOpLocked(volID)
+				op.attachPending = true
+				op.attachServerID = srvID
+				op.attachServerName = srv.Name
+				op.attachVisRemaining = m.volumeAttachVisibilityDelayPolls
+				op.attachStatusRemaining = m.volumeAttachStatusDelayPolls
+				if op.attachVisRemaining == 0 {
+					vol.Attachments = append(vol.Attachments, vpscommon.IDName{ID: srvID, Name: srv.Name})
+					vol.Status = "attaching"
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		case http.MethodDelete:
+			attached := false
+			for _, att := range vol.Attachments {
+				if att.ID == srvID {
+					attached = true
+					break
+				}
+			}
+			if !attached {
+				writeVPSNotFound(w, "volume not attached to server")
+				return
+			}
+			if m.volumeDetachDelayPolls == 0 {
+				removeVolumeAttachmentLocked(vol, srvID)
+				if len(vol.Attachments) == 0 {
+					vol.Status = volumesmodels.VolumeStatusAvailable
+				}
+			} else {
+				vol.Status = volumesmodels.VolumeStatusDetaching
+				op := m.ensureVolumeOpLocked(volID)
+				op.detachPending = true
+				op.detachServerID = srvID
+				op.detachRemaining = m.volumeDetachDelayPolls
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+	}
+
 	writeVPSNotFound(w, "unsupported server route")
+}
+
+func cloneMockVolume(v *volumesmodels.Volume) *volumesmodels.Volume {
+	cp := *v
+	if v.CreatedAt != nil {
+		t := *v.CreatedAt
+		cp.CreatedAt = &t
+	}
+	if v.UpdatedAt != nil {
+		t := *v.UpdatedAt
+		cp.UpdatedAt = &t
+	}
+	if v.Attachments != nil {
+		cp.Attachments = append([]vpscommon.IDName(nil), v.Attachments...)
+	}
+	return &cp
+}
+
+func removeVolumeAttachmentLocked(vol *volumesmodels.Volume, serverID string) {
+	kept := make([]vpscommon.IDName, 0, len(vol.Attachments))
+	for _, att := range vol.Attachments {
+		if att.ID == serverID {
+			continue
+		}
+		kept = append(kept, att)
+	}
+	vol.Attachments = kept
+}
+
+func (m *mockVPSAPI) ensureVolumeOpLocked(volID string) *mockVolumeTransition {
+	op, ok := m.volumeOps[volID]
+	if !ok {
+		op = &mockVolumeTransition{}
+		m.volumeOps[volID] = op
+	}
+	return op
+}
+
+// advanceVolumeLocked applies one poll step of pending transitions for volID.
+// Returns false if the volume was deleted on this poll.
+func (m *mockVPSAPI) advanceVolumeLocked(volID string) bool {
+	vol, ok := m.volumes[volID]
+	if !ok {
+		return false
+	}
+	op, ok := m.volumeOps[volID]
+	if !ok {
+		return true
+	}
+
+	if op.createPending {
+		if op.createRemaining > 0 {
+			op.createRemaining--
+		} else {
+			vol.Status = volumesmodels.VolumeStatusAvailable
+			op.createPending = false
+		}
+	}
+
+	if op.extendPending {
+		if op.extendStatusRemaining > 0 {
+			op.extendStatusRemaining--
+		} else {
+			vol.Status = op.extendFinalStatus
+		}
+		if op.extendSizeRemaining > 0 {
+			op.extendSizeRemaining--
+		} else {
+			vol.Size = op.extendTargetSize
+		}
+		if op.extendStatusRemaining == 0 && op.extendSizeRemaining == 0 && vol.Status == op.extendFinalStatus && vol.Size == op.extendTargetSize {
+			op.extendPending = false
+		}
+	}
+
+	if op.attachPending {
+		attached := false
+		if op.attachVisRemaining > 0 {
+			op.attachVisRemaining--
+		} else {
+			for _, att := range vol.Attachments {
+				if att.ID == op.attachServerID {
+					attached = true
+					break
+				}
+			}
+			if !attached {
+				vol.Attachments = append(vol.Attachments, vpscommon.IDName{
+					ID:   op.attachServerID,
+					Name: op.attachServerName,
+				})
+				attached = true
+			}
+		}
+		if op.attachStatusRemaining > 0 {
+			op.attachStatusRemaining--
+			if len(vol.Attachments) > 0 && vol.Status == volumesmodels.VolumeStatusAvailable {
+				vol.Status = "attaching"
+			}
+		} else {
+			vol.Status = volumesmodels.VolumeStatusInUse
+		}
+		if attached && op.attachVisRemaining == 0 && op.attachStatusRemaining == 0 && vol.Status == volumesmodels.VolumeStatusInUse {
+			op.attachPending = false
+		}
+	}
+
+	if op.detachPending {
+		if op.detachRemaining > 0 {
+			op.detachRemaining--
+		} else {
+			removeVolumeAttachmentLocked(vol, op.detachServerID)
+			if len(vol.Attachments) == 0 {
+				vol.Status = volumesmodels.VolumeStatusAvailable
+			}
+			op.detachPending = false
+		}
+	}
+
+	if op.deletePending {
+		if op.deleteRemaining > 0 {
+			op.deleteRemaining--
+		} else {
+			delete(m.volumes, volID)
+			delete(m.volumeOps, volID)
+			return false
+		}
+	}
+
+	return true
+}
+
+func (m *mockVPSAPI) handleVolumesLocked(w http.ResponseWriter, r *http.Request, parts []string, body []byte) {
+	// GET /volumes
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		ids := make([]string, 0, len(m.volumes))
+		for id := range m.volumes {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		list := make([]*volumesmodels.Volume, 0, len(ids))
+		for _, id := range ids {
+			list = append(list, cloneMockVolume(m.volumes[id]))
+		}
+		writeJSON(w, http.StatusOK, volumesmodels.VolumeListResponse{Volumes: list})
+		return
+	}
+
+	// POST /volumes
+	if len(parts) == 1 && r.Method == http.MethodPost {
+		var req volumesmodels.CreateVolumeRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+			return
+		}
+		id := m.nextUUID('7')
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		status := volumesmodels.VolumeStatusAvailable
+		if m.volumeCreateDelayPolls > 0 {
+			status = volumesmodels.VolumeStatusCreating
+			op := m.ensureVolumeOpLocked(id)
+			op.createPending = true
+			op.createRemaining = m.volumeCreateDelayPolls
+		}
+		vol := &volumesmodels.Volume{
+			ID:          id,
+			Name:        req.Name,
+			Description: req.Description,
+			Type:        req.Type,
+			Size:        req.Size,
+			Status:      status,
+			ProjectID:   testProjectID,
+			CreatedAt:   &now,
+			UpdatedAt:   &now,
+		}
+		m.volumes[id] = vol
+		writeJSON(w, http.StatusCreated, cloneMockVolume(vol))
+		return
+	}
+
+	if len(parts) == 2 {
+		id := parts[1]
+		switch r.Method {
+		case http.MethodGet:
+			if !m.advanceVolumeLocked(id) {
+				writeVPSNotFound(w, "volume not found")
+				return
+			}
+			writeJSON(w, http.StatusOK, cloneMockVolume(m.volumes[id]))
+			return
+		case http.MethodPut:
+			vol, ok := m.volumes[id]
+			if !ok {
+				writeVPSNotFound(w, "volume not found")
+				return
+			}
+			var req volumesmodels.UpdateVolumeRequest
+			if err := json.Unmarshal(body, &req); err != nil {
+				writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+				return
+			}
+			if req.Name != "" {
+				vol.Name = req.Name
+			}
+			if req.Description != "" {
+				vol.Description = req.Description
+			}
+			writeJSON(w, http.StatusOK, cloneMockVolume(vol))
+			return
+		case http.MethodDelete:
+			vol, ok := m.volumes[id]
+			if !ok {
+				writeVPSNotFound(w, "volume not found")
+				return
+			}
+			if m.volumeHasSnapshots[id] {
+				writeVPSError(w, http.StatusConflict, 15000009, "volume has dependent snapshots")
+				return
+			}
+			if len(vol.Attachments) > 0 {
+				writeVPSError(w, http.StatusConflict, 15000009, "volume is currently attached")
+				return
+			}
+			if m.volumeDeleteDelayPolls == 0 {
+				delete(m.volumes, id)
+				delete(m.volumeOps, id)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			vol.Status = "DELETING"
+			op := m.ensureVolumeOpLocked(id)
+			op.deletePending = true
+			op.deleteRemaining = m.volumeDeleteDelayPolls
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+	}
+
+	// POST /volumes/{id}/action
+	if len(parts) == 3 && parts[2] == "action" && r.Method == http.MethodPost {
+		id := parts[1]
+		vol, ok := m.volumes[id]
+		if !ok {
+			writeVPSNotFound(w, "volume not found")
+			return
+		}
+		var req volumesmodels.VolumeActionRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+			return
+		}
+		switch req.Action {
+		case volumesmodels.VolumeActionExtend:
+			if m.volumeRejectInUseExtend && (strings.EqualFold(string(vol.Status), string(volumesmodels.VolumeStatusInUse)) || len(vol.Attachments) > 0) {
+				writeVPSError(w, http.StatusConflict, 15000009, "extending an in-use volume is not supported")
+				return
+			}
+			if req.NewSize <= vol.Size {
+				writeVPSError(w, http.StatusBadRequest, 15000002, "new_size must be greater than current size")
+				return
+			}
+			finalStatus := volumesmodels.VolumeStatusAvailable
+			if len(vol.Attachments) > 0 {
+				finalStatus = volumesmodels.VolumeStatusInUse
+			}
+			if m.volumeExtendStatusDelayPolls == 0 && m.volumeExtendSizeDelayPolls == 0 {
+				vol.Size = req.NewSize
+				vol.Status = finalStatus
+			} else {
+				op := m.ensureVolumeOpLocked(id)
+				op.extendPending = true
+				op.extendStatusRemaining = m.volumeExtendStatusDelayPolls
+				op.extendSizeRemaining = m.volumeExtendSizeDelayPolls
+				op.extendTargetSize = req.NewSize
+				op.extendFinalStatus = finalStatus
+				if op.extendStatusRemaining > 0 {
+					vol.Status = volumesmodels.VolumeStatusExtending
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		default:
+			writeVPSError(w, http.StatusBadRequest, 15000002, "unsupported volume action")
+			return
+		}
+	}
+
+	writeVPSNotFound(w, "unsupported volume route")
 }
 
 func (m *mockVPSAPI) handleFloatingIPsLocked(w http.ResponseWriter, r *http.Request, parts []string, body []byte) {

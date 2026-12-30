@@ -323,6 +323,8 @@ func (p *ZillaforgeProvider) Resources(ctx context.Context) []func() resource.Re
 		vps_resource.NewKeypairResource,
 		vps_resource.NewSecurityGroupResource,
 		vps_resource.NewServerResource,
+		vps_resource.NewVolumeResource,
+		vps_resource.NewVolumeAttachmentResource,
 	}
 }
 
@@ -337,6 +339,7 @@ func (p *ZillaforgeProvider) DataSources(ctx context.Context) []func() datasourc
 		vps_data.NewNetworkDataSource,
 		vps_data.NewKeypairDataSource,
 		vps_data.NewSecurityGroupsDataSource,
+		vps_data.NewVolumesDataSource,
 		vrm_data.NewImagesDataSource,
 	}
 }
