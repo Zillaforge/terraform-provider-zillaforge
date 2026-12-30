@@ -6,7 +6,7 @@ Defines Terraform lifecycle, networking, initialization, import, and asynchronou
 ## Requirements
 
 ### Requirement: Server lifecycle and schema
-The `zillaforge_server` resource MUST create, read, update, delete, and import VPS instances using a unique 1-255 character name, flavor ID, image ID, and at least one network attachment. It MUST support optional description, `keypair` ID, raw sensitive `password` and `user_data` (Base64-encoded once by the provider), per-attachment security groups, requested IPv4 address, and at most one primary attachment, with matching schema documentation and examples.
+The `zillaforge_server` resource MUST create, read, update, delete, and import VPS instances using a unique 1-255 character name, flavor ID, image ID, and at least one network attachment. It MUST support optional description, `keypair` ID, raw sensitive `password` and `user_data` (Base64-encoded once by the provider), per-attachment security groups and requested IPv4 address, with matching schema documentation and examples.
 
 #### Scenario: Create a server
 - **WHEN** a user supplies valid flavor, image, network, and optional initialization settings (`keypair` ID, raw `password`, raw `user_data`)
@@ -145,3 +145,21 @@ Once server creation succeeds at the platform API and while the provider RPC rem
 #### Scenario: Parent RPC cancellation or abrupt process termination during post-create error
 - **WHEN** the parent provider RPC context is canceled or the Terraform/provider process terminates abruptly during post-create waiting or error handling
 - **THEN** state delivery and disk flushing are recognized as best-effort and not guaranteed across a canceled RPC or terminated process, leaving manual platform inspection and deletion as the residual recovery path
+
+### Requirement: Network attachment order
+On create, `zillaforge_server` MUST send NICs to VPS in `network_attachment` block order. `Read` MUST keep the attachment order recorded in state. Documentation MUST state that block order sets NIC order only at creation, that the guest operating system decides default routing, and that reordering the blocks of an existing server is not supported.
+
+#### Scenario: Create with multiple attachments
+- **WHEN** a user creates a server with two `network_attachment` blocks whose first network ID sorts after the second
+- **THEN** the create request lists the NICs in block order, state records them in the same order, and a following plan is empty
+
+### Requirement: State from versions with a primary attachment
+`zillaforge_server` state written by earlier provider versions that contains `network_attachment.primary` MUST remain usable without manual state edits. Once `primary` is removed from the configuration, the next plan MUST NOT propose changes caused by the removed attribute.
+
+#### Scenario: Upgrade with existing state
+- **WHEN** state from an earlier version contains `primary` values, the configuration no longer sets `primary`, and the server is otherwise unchanged
+- **THEN** planning succeeds and proposes no changes
+
+#### Scenario: Configuration still sets primary
+- **WHEN** a configuration sets `primary` in a `network_attachment` block
+- **THEN** validation fails with an unsupported argument error naming `primary`, before any VPS request is sent
