@@ -15,11 +15,8 @@ import (
 
 	cloudsdk "github.com/Zillaforge/cloud-sdk"
 	flavormodels "github.com/Zillaforge/cloud-sdk/models/vps/flavors"
-	networksmodels "github.com/Zillaforge/cloud-sdk/models/vps/networks"
 	vrmcommon "github.com/Zillaforge/cloud-sdk/models/vrm/common"
-	networksclient "github.com/Zillaforge/cloud-sdk/modules/vps/networks"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/acceptancetest"
-	vpshelper "github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/helper"
 	vrmhelper "github.com/Zillaforge/terraform-provider-zillaforge/internal/vrm/helper"
 )
 
@@ -30,8 +27,6 @@ type precheckRequirements struct {
 	flavors          bool
 	volumeTypes      bool
 	images           bool
-	networks         int
-	networksExternal int
 	imageFilterCases []string
 	allImageFilters  bool
 }
@@ -58,30 +53,6 @@ func RequireImages() RequireOpt {
 	}
 }
 
-// RequireNetworks requires at least n networks sorted deterministically by ID
-// ascending, where each of sorted[0..n-1] has status "ACTIVE".
-func RequireNetworks(n int) RequireOpt {
-	return func(r *precheckRequirements) {
-		if n > r.networks {
-			r.networks = n
-		}
-	}
-}
-
-// RequireNetworksWithExternalNetwork requires at least n networks sorted
-// deterministically by ID ascending, where each of sorted[0..n-1] is "ACTIVE"
-// and attached to a router with an external network (RouterID + ExtNetworkID/ExtNetwork).
-func RequireNetworksWithExternalNetwork(n int) RequireOpt {
-	return func(r *precheckRequirements) {
-		if n > r.networksExternal {
-			r.networksExternal = n
-		}
-		if n > r.networks {
-			r.networks = n
-		}
-	}
-}
-
 // RequireImageFilterCase validates a filtered VRM images data-source test case
 // by looking up its canonical definition in acceptancetest.FilteredImageTests.
 // Missing optional TF_ACC_IMAGES_* variables skip the test (ErrMissingEnv);
@@ -103,8 +74,6 @@ func fullSuitePrecheckOpts() []RequireOpt {
 		RequireFlavors(),
 		RequireVolumeTypes(),
 		RequireImages(),
-		RequireNetworks(2),
-		RequireNetworksWithExternalNetwork(2),
 		requireAllImageFilterCases(),
 	}
 }
@@ -116,7 +85,6 @@ type precheckCloudClient interface {
 	ListVolumeTypes(ctx context.Context) ([]string, error)
 	ListTags(ctx context.Context) ([]*vrmcommon.Tag, error)
 	ListTagsForRepository(ctx context.Context, repoName string, fallbackListAll func(context.Context) ([]*vrmcommon.Tag, error)) ([]*vrmcommon.Tag, error)
-	ListNetworksDetail(ctx context.Context) ([]*networksclient.NetworkResource, error)
 }
 
 type sdkPrecheckCloudClient struct {
@@ -141,27 +109,6 @@ func (s *sdkPrecheckCloudClient) ListTagsForRepository(
 	fallbackListAll func(context.Context) ([]*vrmcommon.Tag, error),
 ) ([]*vrmcommon.Tag, error) {
 	return vrmhelper.ListTagsForRepositoryWithFallback(ctx, s.project.VRM(), repoName, fallbackListAll)
-}
-
-func (s *sdkPrecheckCloudClient) ListNetworksDetail(ctx context.Context) (nets []*networksclient.NetworkResource, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			nets = nil
-			err = fmt.Errorf("malformed VPS networks response (SDK panic: %v)", r)
-		}
-	}()
-
-	detail := true
-	nets, err = s.project.VPS().Networks().List(ctx, &networksmodels.ListNetworksOptions{Detail: &detail})
-	if err != nil {
-		return nil, err
-	}
-	for i, n := range nets {
-		if n == nil || n.Network == nil {
-			return nil, fmt.Errorf("malformed VPS networks response: entry %d is null", i)
-		}
-	}
-	return nets, nil
 }
 
 func isPrecheckGateEnabled(getenv func(string) string) bool {
@@ -416,7 +363,7 @@ func (e *precheckEngine) evaluate(ctx context.Context, failOnMissingCreds bool, 
 	}
 
 	// Check if Stage 3 has any cloud prerequisites or image-filter cases to evaluate.
-	needsStage3 := reqs.flavors || reqs.volumeTypes || reqs.images || reqs.networks > 0 || reqs.networksExternal > 0 || len(reqs.imageFilterCases) > 0 || reqs.allImageFilters
+	needsStage3 := reqs.flavors || reqs.volumeTypes || reqs.images || len(reqs.imageFilterCases) > 0 || reqs.allImageFilters
 	if !needsStage3 {
 		return res
 	}
@@ -616,74 +563,6 @@ func (e *precheckEngine) evaluate(ctx context.Context, failOnMissingCreds bool, 
 		}
 	}
 
-	if reqs.networks > 0 || reqs.networksExternal > 0 {
-		requiredCount := reqs.networks
-		if reqs.networksExternal > requiredCount {
-			requiredCount = reqs.networksExternal
-		}
-		raw, fetchErr := e.cache.getOrFetch(cacheKey("networks"), func() (any, error) {
-			nets, err := cloud.ListNetworksDetail(ctx)
-			if err != nil {
-				return nil, err
-			}
-			for i, n := range nets {
-				if n == nil || n.Network == nil {
-					return nil, fmt.Errorf("malformed VPS networks response: entry %d is null", i)
-				}
-			}
-			sorted := make([]*networksclient.NetworkResource, len(nets))
-			copy(sorted, nets)
-			vpshelper.SortNetworksDeterministic(sorted)
-			return sorted, nil
-		})
-		if fetchErr != nil {
-			stage3Failures = append(stage3Failures, fmt.Sprintf("networks: fetch failed: %v (verify VPS endpoint reachability and network permissions)", fetchErr))
-		} else {
-			sortedNets, _ := raw.([]*networksclient.NetworkResource)
-			if len(sortedNets) < requiredCount {
-				stage3Failures = append(stage3Failures, fmt.Sprintf(
-					"networks: observed %d, required >= %d ACTIVE network(s) (create at least %d ACTIVE network(s) in this project)",
-					len(sortedNets),
-					requiredCount,
-					requiredCount,
-				))
-			}
-
-			activeCheckLimit := requiredCount
-			if len(sortedNets) < activeCheckLimit {
-				activeCheckLimit = len(sortedNets)
-			}
-			for i := 0; i < activeCheckLimit; i++ {
-				net := sortedNets[i]
-				if net == nil || net.Network == nil {
-					stage3Failures = append(stage3Failures, fmt.Sprintf("networks: sorted[%d] is nil, required status \"ACTIVE\"", i))
-					continue
-				}
-				if net.Status != "ACTIVE" {
-					stage3Failures = append(stage3Failures, fmt.Sprintf(
-						"networks: sorted[%d] (%s, id=%s) has status %q, required \"ACTIVE\" (fixtures select networks[0..%d] sorted by ID)",
-						i,
-						net.Name,
-						net.ID,
-						net.Status,
-						requiredCount-1,
-					))
-				}
-			}
-
-			extCheckLimit := reqs.networksExternal
-			if len(sortedNets) < extCheckLimit {
-				extCheckLimit = len(sortedNets)
-			}
-			for i := 0; i < extCheckLimit; i++ {
-				net := sortedNets[i]
-				if !hasExternalNetworkWiring(net) {
-					stage3Failures = append(stage3Failures, formatMissingExternalNetwork(i, net))
-				}
-			}
-		}
-	}
-
 	if len(stage3Failures) > 0 {
 		res.stage = "Stage 3: Cloud Prerequisites"
 		res.failures = stage3Failures
@@ -715,35 +594,6 @@ func formatImageFilterError(tc acceptancetest.ImageFilterCase, err error) string
 		tc.TestName,
 		err,
 		strings.Join(tc.EnvVars, ", "),
-	)
-}
-
-func hasExternalNetworkWiring(nr *networksclient.NetworkResource) bool {
-	if nr == nil || nr.Network == nil {
-		return false
-	}
-	if nr.RouterID == "" || nr.Router == nil {
-		return false
-	}
-	return nr.Router.ExtNetworkID != "" || nr.Router.ExtNetwork != nil
-}
-
-func formatMissingExternalNetwork(idx int, nr *networksclient.NetworkResource) string {
-	if nr == nil || nr.Network == nil {
-		return fmt.Sprintf("external_network: sorted[%d] is nil; attach network to a router with an external network", idx)
-	}
-	reason := "no router attached (router_id/router missing)"
-	if nr.RouterID != "" && nr.Router != nil {
-		reason = fmt.Sprintf("attached router %q (%s) has no external network (extnetwork_id/extnetwork missing)", nr.Router.Name, nr.RouterID)
-	} else if nr.RouterID != "" {
-		reason = fmt.Sprintf("router %q detail missing external network association", nr.RouterID)
-	}
-	return fmt.Sprintf(
-		"external_network: sorted[%d] (%s, id=%s) lacks external-network wiring: %s (remediation: attach this network to a router connected to an external network for floating IP tests)",
-		idx,
-		nr.Name,
-		nr.ID,
-		reason,
 	)
 }
 

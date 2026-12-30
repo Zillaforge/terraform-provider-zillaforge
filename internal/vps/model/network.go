@@ -20,3 +20,14 @@ type NetworkModel struct {
 	Status      types.String `tfsdk:"status"`
 	Description types.String `tfsdk:"description"`
 }
+
+// NetworkResourceModel represents the Terraform state for a zillaforge_network resource.
+type NetworkResourceModel struct {
+	ID          types.String `tfsdk:"id"`
+	Name        types.String `tfsdk:"name"`
+	Description types.String `tfsdk:"description"`
+	CIDR        types.String `tfsdk:"cidr"`
+	Gateway     types.String `tfsdk:"gateway"`
+	RouterID    types.String `tfsdk:"router_id"`
+	Status      types.String `tfsdk:"status"`
+}

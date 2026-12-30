@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Zillaforge/terraform-provider-zillaforge/internal/acceptancetest"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/provider"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
@@ -18,9 +19,9 @@ func TestAccVolumeAttachmentResource_AttachMoveDetachImport(t *testing.T) {
 	volType := testAccVolumePrerequisites(t,
 		provider.RequireFlavors(),
 		provider.RequireImages(),
-		provider.RequireNetworks(1),
 	)
 	prefix := fmt.Sprintf("tf-acc-volatt-%d", time.Now().UnixNano()%100000)
+	netHCL := acceptancetest.NewTestNetwork("volume-attach").HCL("test")
 	var volID string
 
 	resource.Test(t, resource.TestCase{
@@ -29,14 +30,13 @@ func TestAccVolumeAttachmentResource_AttachMoveDetachImport(t *testing.T) {
 				provider.RequireFlavors(),
 				provider.RequireVolumeTypes(),
 				provider.RequireImages(),
-				provider.RequireNetworks(1),
 			)
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
 				// Attach volume to server 1.
-				Config: testAccVolumeAttachmentMoveConfig(prefix, volType, "srv1", true),
+				Config: testAccVolumeAttachmentMoveConfig(netHCL, prefix, volType, "srv1", true),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet("zillaforge_volume_attachment.test", "id"),
 					resource.TestCheckResourceAttrPair("zillaforge_volume_attachment.test", "server_id", "zillaforge_server.srv1", "id"),
@@ -55,7 +55,7 @@ func TestAccVolumeAttachmentResource_AttachMoveDetachImport(t *testing.T) {
 			},
 			{
 				// Move attachment from server 1 to server 2 without replacing volume.
-				Config: testAccVolumeAttachmentMoveConfig(prefix, volType, "srv2", true),
+				Config: testAccVolumeAttachmentMoveConfig(netHCL, prefix, volType, "srv2", true),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPair("zillaforge_volume_attachment.test", "server_id", "zillaforge_server.srv2", "id"),
 					resource.TestCheckResourceAttrPair("zillaforge_volume_attachment.test", "volume_id", "zillaforge_volume.test", "id"),
@@ -69,7 +69,7 @@ func TestAccVolumeAttachmentResource_AttachMoveDetachImport(t *testing.T) {
 			},
 			{
 				// Detach by removing attachment while keeping servers and volume.
-				Config: testAccVolumeAttachmentMoveConfig(prefix, volType, "srv2", false),
+				Config: testAccVolumeAttachmentMoveConfig(netHCL, prefix, volType, "srv2", false),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrWith("zillaforge_volume.test", "id", func(v string) error {
 						if v != volID {
@@ -99,9 +99,9 @@ func TestAccVolumeAttachmentResource_ExtendInUse(t *testing.T) {
 	volType := testAccVolumePrerequisites(t,
 		provider.RequireFlavors(),
 		provider.RequireImages(),
-		provider.RequireNetworks(1),
 	)
 	prefix := fmt.Sprintf("tf-acc-volext-%d", time.Now().UnixNano()%100000)
+	netHCL := acceptancetest.NewTestNetwork("volume-extend").HCL("test")
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
@@ -109,20 +109,19 @@ func TestAccVolumeAttachmentResource_ExtendInUse(t *testing.T) {
 				provider.RequireFlavors(),
 				provider.RequireVolumeTypes(),
 				provider.RequireImages(),
-				provider.RequireNetworks(1),
 			)
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: testAccVolumeAttachmentExtendConfig(prefix, volType, 10),
+				Config: testAccVolumeAttachmentExtendConfig(netHCL, prefix, volType, 10),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("zillaforge_volume.test", "size", "10"),
 					resource.TestCheckResourceAttrSet("zillaforge_volume_attachment.test", "id"),
 				),
 			},
 			{
-				Config: testAccVolumeAttachmentExtendConfig(prefix, volType, 15),
+				Config: testAccVolumeAttachmentExtendConfig(netHCL, prefix, volType, 15),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("zillaforge_volume.test", "size", "15"),
 					resource.TestCheckResourceAttr("zillaforge_volume.test", "status", "in-use"),
@@ -133,7 +132,7 @@ func TestAccVolumeAttachmentResource_ExtendInUse(t *testing.T) {
 	})
 }
 
-func testAccVolumeAttachmentMoveConfig(prefix, volType, targetServer string, includeAttachment bool) string {
+func testAccVolumeAttachmentMoveConfig(netHCL, prefix, volType, targetServer string, includeAttachment bool) string {
 	attBlock := ""
 	if includeAttachment {
 		attBlock = fmt.Sprintf(`
@@ -146,8 +145,7 @@ resource "zillaforge_volume_attachment" "test" {
 	return fmt.Sprintf(`
 data "zillaforge_flavors" "test" {}
 data "zillaforge_images" "test" {}
-data "zillaforge_networks" "test" {}
-
+%s
 resource "zillaforge_security_group" "sg" {
   name = "%s-sg"
 }
@@ -160,7 +158,7 @@ resource "zillaforge_server" "srv1" {
   wait_for_deleted = true
 
   network_attachment {
-    network_id         = data.zillaforge_networks.test.networks[0].id
+    network_id         = zillaforge_network.test.id
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
@@ -173,7 +171,7 @@ resource "zillaforge_server" "srv2" {
   wait_for_deleted = true
 
   network_attachment {
-    network_id         = data.zillaforge_networks.test.networks[0].id
+    network_id         = zillaforge_network.test.id
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
@@ -184,15 +182,14 @@ resource "zillaforge_volume" "test" {
   size = 10
 }
 %s
-`, prefix, prefix, prefix, prefix, volType, attBlock)
+`, netHCL, prefix, prefix, prefix, prefix, volType, attBlock)
 }
 
-func testAccVolumeAttachmentExtendConfig(prefix, volType string, size int) string {
+func testAccVolumeAttachmentExtendConfig(netHCL, prefix, volType string, size int) string {
 	return fmt.Sprintf(`
 data "zillaforge_flavors" "test" {}
 data "zillaforge_images" "test" {}
-data "zillaforge_networks" "test" {}
-
+%s
 resource "zillaforge_security_group" "sg" {
   name = "%s-sg"
 }
@@ -205,7 +202,7 @@ resource "zillaforge_server" "srv" {
   wait_for_deleted = true
 
   network_attachment {
-    network_id         = data.zillaforge_networks.test.networks[0].id
+    network_id         = zillaforge_network.test.id
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
@@ -220,5 +217,5 @@ resource "zillaforge_volume_attachment" "test" {
   server_id = zillaforge_server.srv.id
   volume_id = zillaforge_volume.test.id
 }
-`, prefix, prefix, prefix, volType, size)
+`, netHCL, prefix, prefix, prefix, volType, size)
 }

@@ -17,9 +17,7 @@ import (
 	"testing"
 
 	flavormodels "github.com/Zillaforge/cloud-sdk/models/vps/flavors"
-	networksmodels "github.com/Zillaforge/cloud-sdk/models/vps/networks"
 	vrmcommon "github.com/Zillaforge/cloud-sdk/models/vrm/common"
-	networksclient "github.com/Zillaforge/cloud-sdk/modules/vps/networks"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/acceptancetest"
 )
 
@@ -28,13 +26,11 @@ type fakeCloudClient struct {
 	volumeTypesFn func(ctx context.Context) ([]string, error)
 	tagsFn        func(ctx context.Context) ([]*vrmcommon.Tag, error)
 	repoTagsFn    func(ctx context.Context, repoName string) ([]*vrmcommon.Tag, error)
-	networksFn    func(ctx context.Context) ([]*networksclient.NetworkResource, error)
 
 	flavorCalls     atomic.Int32
 	volumeTypeCalls atomic.Int32
 	tagCalls        atomic.Int32
 	repoTagCalls    atomic.Int32
-	networkCalls    atomic.Int32
 }
 
 func (f *fakeCloudClient) ListFlavors(ctx context.Context) ([]*flavormodels.Flavor, error) {
@@ -94,37 +90,6 @@ func (f *fakeCloudClient) ListTagsForRepository(
 		}
 	}
 	return out, nil
-}
-
-func (f *fakeCloudClient) ListNetworksDetail(ctx context.Context) ([]*networksclient.NetworkResource, error) {
-	f.networkCalls.Add(1)
-	if f.networksFn != nil {
-		return f.networksFn(ctx)
-	}
-	return []*networksclient.NetworkResource{
-		makeTestNetwork("net-1", "net-one", "ACTIVE", "router-1", "ext-1"),
-		makeTestNetwork("net-2", "net-two", "ACTIVE", "router-2", "ext-2"),
-	}, nil
-}
-
-func makeTestNetwork(id, name, status, routerID, extNetID string) *networksclient.NetworkResource {
-	var router *networksmodels.RouterInfo
-	if routerID != "" {
-		router = &networksmodels.RouterInfo{
-			ID:           routerID,
-			Name:         "r-" + routerID,
-			ExtNetworkID: extNetID,
-		}
-	}
-	return &networksclient.NetworkResource{
-		Network: &networksmodels.Network{
-			ID:       id,
-			Name:     name,
-			Status:   status,
-			RouterID: routerID,
-			Router:   router,
-		},
-	}
 }
 
 func makeEnvGetter(m map[string]string) func(string) string {
@@ -288,7 +253,7 @@ func TestPrecheck_Stage2_ConnectivityFailureStopsBeforeStage3(t *testing.T) {
 	}
 	eng, _, _ := newTestEngine(t, env, cloud, errors.New("401 unauthorized"), nil)
 
-	res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireVolumeTypes(), RequireImages(), RequireNetworks(1))
+	res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireVolumeTypes(), RequireImages())
 	if len(res.failures) != 1 {
 		t.Fatalf("expected 1 Stage 2 failure, got %d: %v", len(res.failures), res.failures)
 	}
@@ -299,7 +264,7 @@ func TestPrecheck_Stage2_ConnectivityFailureStopsBeforeStage3(t *testing.T) {
 	if !strings.Contains(banner, regionalEndpoints["legacy"].api) || !strings.Contains(banner, "401 unauthorized") {
 		t.Errorf("expected resolved endpoint and error in banner:\n%s", banner)
 	}
-	if cloud.flavorCalls.Load() != 0 || cloud.networkCalls.Load() != 0 || cloud.tagCalls.Load() != 0 || cloud.volumeTypeCalls.Load() != 0 {
+	if cloud.flavorCalls.Load() != 0 || cloud.tagCalls.Load() != 0 || cloud.volumeTypeCalls.Load() != 0 {
 		t.Fatalf("expected zero Stage 3 calls after Stage 2 failure")
 	}
 }
@@ -335,78 +300,6 @@ func TestPrecheck_Stage3_ImageOrderingCounterExample(t *testing.T) {
 	}
 	if !strings.Contains(res.failures[0], "sorted[0]") || !strings.Contains(res.failures[0], "queued") {
 		t.Fatalf("expected diagnostic naming sorted[0] and status queued, got: %s", res.failures[0])
-	}
-}
-
-func TestPrecheck_Stage3_NetworkOrderingAndThirdActiveDoesNotCompensate(t *testing.T) {
-	cloud := &fakeCloudClient{
-		networksFn: func(ctx context.Context) ([]*networksclient.NetworkResource, error) {
-			// Returned out of order; after sorting by ID: id-1 (ACTIVE), id-2 (DOWN), id-3 (ACTIVE).
-			return []*networksclient.NetworkResource{
-				makeTestNetwork("id-3", "third", "ACTIVE", "r3", "ext-3"),
-				makeTestNetwork("id-1", "first", "ACTIVE", "r1", "ext-1"),
-				makeTestNetwork("id-2", "second", "DOWN", "r2", "ext-2"),
-			}, nil
-		},
-	}
-	env := map[string]string{
-		"ZILLAFORGE_API_KEY":    generateTestJWT(t, ""),
-		"ZILLAFORGE_PROJECT_ID": "proj-1",
-	}
-	eng, _, _ := newTestEngine(t, env, cloud, nil, nil)
-
-	// RequireNetworks(1) should pass because sorted[0] (id-1) is ACTIVE.
-	res1 := eng.evaluate(t.Context(), true, RequireNetworks(1))
-	if len(res1.failures) != 0 {
-		t.Fatalf("expected RequireNetworks(1) to pass, got: %v", res1.failures)
-	}
-
-	// RequireNetworks(2) must fail because sorted[1] (id-2) is DOWN, even though id-3 is ACTIVE.
-	// Also verifies different thresholds reuse the same cached network list (networkCalls stays 1).
-	res2 := eng.evaluate(t.Context(), true, RequireNetworks(2))
-	if len(res2.failures) != 1 {
-		t.Fatalf("expected RequireNetworks(2) to fail for sorted[1]=DOWN, got: %v", res2.failures)
-	}
-	if !strings.Contains(res2.failures[0], "sorted[1]") || !strings.Contains(res2.failures[0], "id-2") || !strings.Contains(res2.failures[0], "DOWN") {
-		t.Fatalf("expected failure identifying sorted[1] id-2 DOWN, got: %s", res2.failures[0])
-	}
-	if cloud.networkCalls.Load() != 1 {
-		t.Fatalf("expected cached network list reused across thresholds (1 call), got %d", cloud.networkCalls.Load())
-	}
-}
-
-func TestPrecheck_Stage3_ExternalNetworkPerFixture(t *testing.T) {
-	cloud := &fakeCloudClient{
-		networksFn: func(ctx context.Context) ([]*networksclient.NetworkResource, error) {
-			return []*networksclient.NetworkResource{
-				makeTestNetwork("id-1", "wired-net", "ACTIVE", "router-1", "ext-1"),
-				makeTestNetwork("id-2", "isolated-net", "ACTIVE", "", ""),
-			}, nil
-		},
-	}
-	env := map[string]string{
-		"ZILLAFORGE_API_KEY":    generateTestJWT(t, ""),
-		"ZILLAFORGE_PROJECT_ID": "proj-1",
-	}
-	eng, _, _ := newTestEngine(t, env, cloud, nil, nil)
-
-	// Non-FIP 2-network fixture passes.
-	if res := eng.evaluate(t.Context(), true, RequireNetworks(2)); len(res.failures) != 0 {
-		t.Fatalf("expected RequireNetworks(2) to pass, got: %v", res.failures)
-	}
-
-	// Single-NIC FIP fixture passes (sorted[0] has router + extnetwork).
-	if res := eng.evaluate(t.Context(), true, RequireNetworksWithExternalNetwork(1)); len(res.failures) != 0 {
-		t.Fatalf("expected RequireNetworksWithExternalNetwork(1) to pass, got: %v", res.failures)
-	}
-
-	// Multi-NIC FIP fixture fails because sorted[1] lacks router/external-network wiring.
-	res := eng.evaluate(t.Context(), true, RequireNetworksWithExternalNetwork(2))
-	if len(res.failures) != 1 {
-		t.Fatalf("expected RequireNetworksWithExternalNetwork(2) to fail on sorted[1], got: %v", res.failures)
-	}
-	if !strings.Contains(res.failures[0], "sorted[1]") || !strings.Contains(res.failures[0], "id-2") {
-		t.Fatalf("expected failure naming sorted[1] id-2, got: %s", res.failures[0])
 	}
 }
 
@@ -555,9 +448,6 @@ func TestPrecheck_Stage3_FetchErrorVsZeroCountRendering(t *testing.T) {
 		tagsFn: func(ctx context.Context) ([]*vrmcommon.Tag, error) {
 			return nil, errors.New("vrm 503 unavailable")
 		},
-		networksFn: func(ctx context.Context) ([]*networksclient.NetworkResource, error) {
-			return []*networksclient.NetworkResource{}, nil
-		},
 	}
 	env := map[string]string{
 		"ZILLAFORGE_API_KEY":    generateTestJWT(t, ""),
@@ -565,9 +455,9 @@ func TestPrecheck_Stage3_FetchErrorVsZeroCountRendering(t *testing.T) {
 	}
 	eng, _, _ := newTestEngine(t, env, cloud, nil, nil)
 
-	res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireVolumeTypes(), RequireImages(), RequireNetworks(1))
-	if len(res.failures) != 4 {
-		t.Fatalf("expected 4 aggregated Stage 3 failures, got %d: %v", len(res.failures), res.failures)
+	res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireVolumeTypes(), RequireImages())
+	if len(res.failures) != 3 {
+		t.Fatalf("expected 3 aggregated Stage 3 failures, got %d: %v", len(res.failures), res.failures)
 	}
 	banner := res.formatFailureBanner()
 	if !strings.Contains(banner, "flavors: fetch failed: connection refused") {
@@ -581,9 +471,6 @@ func TestPrecheck_Stage3_FetchErrorVsZeroCountRendering(t *testing.T) {
 	}
 	if !strings.Contains(banner, "images (VRM tags): fetch failed: vrm 503 unavailable") {
 		t.Errorf("expected images fetch error, got:\n%s", banner)
-	}
-	if !strings.Contains(banner, "networks: observed 0, required >= 1") {
-		t.Errorf("expected networks zero-count insufficiency, got:\n%s", banner)
 	}
 }
 
@@ -935,7 +822,7 @@ func TestPrecheck_Stage3_NullTagEntriesDoNotPanicAndContinueAggregation(t *testi
 			}
 			eng, _, _ := newTestEngine(t, env, cloud, nil, nil)
 
-			res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireImages(), RequireNetworks(1))
+			res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireImages())
 			banner := res.formatFailureBanner()
 			if !strings.Contains(banner, "malformed VRM tags response") {
 				t.Errorf("expected malformed VRM tags diagnostic, got:\n%s", banner)
@@ -977,7 +864,7 @@ func TestPrecheck_GetenvSpyReadsOnlyRelevantFilterVars(t *testing.T) {
 	}
 
 	t.Run("server test reads zero TF_ACC_IMAGES_* variables", func(t *testing.T) {
-		read := recordReads(RequireFlavors(), RequireVolumeTypes(), RequireImages(), RequireNetworks(1))
+		read := recordReads(RequireFlavors(), RequireVolumeTypes(), RequireImages())
 		for _, k := range []string{"TF_ACC_IMAGES_REPOSITORY", "TF_ACC_IMAGES_TAG", "TF_ACC_IMAGES_TAG_PATTERN", "TF_ACC_IMAGES_TAG_SPECIAL"} {
 			if read[k] {
 				t.Errorf("expected server test not to read %s", k)
@@ -1157,7 +1044,7 @@ func TestPrecheck_Stage3_RepositoryFallbackLoopbackSDK(t *testing.T) {
 		}
 	})
 
-	t.Run("null flavor, repository, and network rows in HTTP 200 payload do not panic, are not cached, and aggregate Stage 3 diagnostics", func(t *testing.T) {
+	t.Run("null flavor and repository rows in HTTP 200 payload do not panic, are not cached, and aggregate Stage 3 diagnostics", func(t *testing.T) {
 		var flavorHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -1167,8 +1054,6 @@ func TestPrecheck_Stage3_RepositoryFallbackLoopbackSDK(t *testing.T) {
 			case "/vps/api/v1/project/" + projID + "/flavors":
 				flavorHits.Add(1)
 				_, _ = w.Write([]byte(`{"flavors":[null]}`))
-			case "/vps/api/v1/project/" + projID + "/networks":
-				_, _ = w.Write([]byte(`{"networks":[null]}`))
 			case "/vrm/api/v1/project/" + projID + "/repositories":
 				_, _ = w.Write([]byte(`{"repositories":[null],"total":1}`))
 			default:
@@ -1190,12 +1075,11 @@ func TestPrecheck_Stage3_RepositoryFallbackLoopbackSDK(t *testing.T) {
 			newClient: newClientWrapper,
 		}
 
-		res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireNetworks(1), RequireImageFilterCase("RepositoryOnly"))
+		res := eng.evaluate(t.Context(), true, RequireFlavors(), RequireImageFilterCase("RepositoryOnly"))
 		banner := res.formatFailureBanner()
 		for _, want := range []string{
 			"malformed VPS flavors response",
 			"malformed VRM repositories response",
-			"malformed VPS networks response",
 		} {
 			if !strings.Contains(banner, want) {
 				t.Errorf("expected banner to contain %q, got:\n%s", want, banner)
@@ -1211,4 +1095,51 @@ func TestPrecheck_Stage3_RepositoryFallbackLoopbackSDK(t *testing.T) {
 			t.Fatalf("expected malformed flavors response not to be cached (2 HTTP calls), got %d", got)
 		}
 	})
+}
+
+func TestPrecheck_FullSuitePassesWithoutAnyNetworkRequest(t *testing.T) {
+	projID := "11111111-1111-4111-8111-111111111111"
+	var networkRequests atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/networks") {
+			networkRequests.Add(1)
+			http.Error(w, "unexpected network request", http.StatusInternalServerError)
+			return
+		}
+		switch r.URL.Path {
+		case "/iam/api/v1/project/" + projID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"projectId": projID, "displayName": "no-networks-project"})
+		case "/vps/api/v1/project/" + projID + "/flavors":
+			_, _ = w.Write([]byte(`{"flavors":[{"id":"flav-1","name":"small"}]}`))
+		case "/vps/api/v1/project/" + projID + "/volume_types":
+			_, _ = w.Write([]byte(`{"volume_types":["__DEFAULT__"]}`))
+		case "/vrm/api/v1/project/" + projID + "/tags":
+			_, _ = w.Write([]byte(`{"tags":[{"id":"tag-1","name":"22.04","status":"active","repository":{"id":"repo-1","name":"ubuntu"}}],"total":1}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	env := map[string]string{
+		"ZILLAFORGE_API_KEY":           generateTestJWT(t, ""),
+		"ZILLAFORGE_PROJECT_ID":        projID,
+		"ZILLAFORGE_API_ENDPOINT":      srv.URL,
+		"ZILLAFORGE_IDENTITY_ENDPOINT": srv.URL,
+	}
+	eng := &precheckEngine{
+		cache:     newPrecheckCache(),
+		getenv:    makeEnvGetter(env),
+		newClient: newClientWrapper,
+	}
+
+	res := eng.evaluate(t.Context(), true, fullSuitePrecheckOpts()...)
+	if len(res.failures) != 0 {
+		t.Fatalf("expected full-suite precheck to pass without networks, got failures:\n%s", res.formatFailureBanner())
+	}
+	if got := networkRequests.Load(); got != 0 {
+		t.Fatalf("expected 0 network requests during full-suite precheck, got %d", got)
+	}
 }

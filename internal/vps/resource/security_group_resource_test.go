@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Zillaforge/terraform-provider-zillaforge/internal/acceptancetest"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/provider"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
@@ -298,16 +299,17 @@ resource "zillaforge_security_group" "delete" {
 // T017: Acceptance test - Block deletion when attached to instances (handle 409).
 func TestAccSecurityGroup_DeleteBlockedWhenAttached(t *testing.T) {
 	name := fmt.Sprintf("test-delete-blocked-%d", time.Now().UnixNano()%100000)
-	config1 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlocked, name, name)
-	config2 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlockedServerOnly, name)
-	config3 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlockedCleanup, name)
+	net := acceptancetest.NewTestNetwork("sg-delete-blocked")
+	netHCL := net.HCL("test")
+	config1 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlocked, netHCL, name, name)
+	config2 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlockedServerOnly, netHCL, name)
+	config3 := fmt.Sprintf(testAccSecurityGroupConfig_deleteBlockedCleanup, netHCL, name)
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			provider.TestAccPreCheckWithRequirements(t,
 				provider.RequireFlavors(),
 				provider.RequireVolumeTypes(),
 				provider.RequireImages(),
-				provider.RequireNetworks(1),
 			)
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
@@ -600,9 +602,7 @@ const testAccSecurityGroupConfig_deleteBlocked = `
 data "zillaforge_flavors" "test" {}
 
 data "zillaforge_images" "test" {}
-
-data "zillaforge_networks" "test" {}
-
+%s
 resource "zillaforge_security_group" "test" {
   name        = "%s-sg"
   description = "Security group for delete blocked test"
@@ -614,10 +614,10 @@ resource "zillaforge_server" "test" {
   image_id  = data.zillaforge_images.test.images[0].id
   password  = "TestPassword123!"
 
-  wait_for_deleted = false
+  wait_for_deleted = true
 
   network_attachment {
-    network_id = data.zillaforge_networks.test.networks[0].id
+    network_id         = zillaforge_network.test.id
     security_group_ids = [zillaforge_security_group.test.id]
   }
 }
@@ -627,19 +627,17 @@ const testAccSecurityGroupConfig_deleteBlockedServerOnly = `
 data "zillaforge_flavors" "test" {}
 
 data "zillaforge_images" "test" {}
-
-data "zillaforge_networks" "test" {}
-
+%s
 resource "zillaforge_server" "test" {
   name      = "%s-server"
   flavor_id = data.zillaforge_flavors.test.flavors[0].id
   image_id  = data.zillaforge_images.test.images[0].id
   password  = "TestPassword123!"
 
-  wait_for_deleted = false
+  wait_for_deleted = true
 
   network_attachment {
-    network_id = data.zillaforge_networks.test.networks[0].id
+    network_id = zillaforge_network.test.id
   }
 }
 `
@@ -648,9 +646,7 @@ const testAccSecurityGroupConfig_deleteBlockedCleanup = `
 data "zillaforge_flavors" "test" {}
 
 data "zillaforge_images" "test" {}
-
-data "zillaforge_networks" "test" {}
-
+%s
 resource "zillaforge_security_group" "test" {
   name        = "%s-sg"
   description = "Security group for delete blocked test"

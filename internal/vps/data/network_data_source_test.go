@@ -6,109 +6,186 @@ package data_test
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"testing"
 
+	"github.com/Zillaforge/terraform-provider-zillaforge/internal/acceptancetest"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/provider"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
+
+func testAccCheckNetworkDataSourceContainsID(dataSourceAddr string, wantPresent bool) resource.TestCheckFunc {
+	const networkResourceAddr = "zillaforge_network.test"
+	return func(s *terraform.State) error {
+		netRS, ok := s.RootModule().Resources[networkResourceAddr]
+		if !ok || netRS.Primary.ID == "" {
+			return fmt.Errorf("network resource %s not found in state", networkResourceAddr)
+		}
+		targetID := netRS.Primary.ID
+
+		dsRS, ok := s.RootModule().Resources[dataSourceAddr]
+		if !ok {
+			return fmt.Errorf("data source %s not found in state", dataSourceAddr)
+		}
+
+		countStr, ok := dsRS.Primary.Attributes["networks.#"]
+		if !ok {
+			return fmt.Errorf("%s missing networks.# attribute", dataSourceAddr)
+		}
+		count, err := strconv.Atoi(countStr)
+		if err != nil {
+			return fmt.Errorf("%s invalid networks.# %q: %w", dataSourceAddr, countStr, err)
+		}
+
+		found := false
+		for i := 0; i < count; i++ {
+			if dsRS.Primary.Attributes[fmt.Sprintf("networks.%d.id", i)] == targetID {
+				found = true
+				break
+			}
+		}
+
+		if wantPresent && !found {
+			return fmt.Errorf("expected %s to include network ID %s (count=%d)", dataSourceAddr, targetID, count)
+		}
+		if !wantPresent && found {
+			return fmt.Errorf("expected %s NOT to include network ID %s", dataSourceAddr, targetID)
+		}
+		return nil
+	}
+}
 
 // T035: Test basic networks query without filters.
 func TestAccNetworkDataSource_basic(t *testing.T) {
+	net := acceptancetest.NewTestNetwork("ds-basic")
+
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: testAccNetworkDataSourceConfig_all,
+				Config: net.HCL("test") + `
+data "zillaforge_networks" "test" {
+  depends_on = [zillaforge_network.test]
+}
+`,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					// Verify networks list exists
 					resource.TestCheckResourceAttrSet("data.zillaforge_networks.test", "networks.#"),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.test", true),
 				),
 			},
 		},
 	})
 }
 
-const testAccNetworkDataSourceConfig_all = `
-data "zillaforge_networks" "test" {}
-`
-
-// T036: Test name filter with exact match.
+// T036: Test name filter with exact match and non-matching name exclusion.
 func TestAccNetworkDataSource_nameFilter(t *testing.T) {
+	net := acceptancetest.NewTestNetwork("ds-name")
+	otherName := net.Name + "-other"
+
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: testAccNetworkDataSourceConfig_name,
+				Config: fmt.Sprintf(`%s
+data "zillaforge_networks" "match" {
+  name       = %q
+  depends_on = [zillaforge_network.test]
+}
+
+data "zillaforge_networks" "other_name" {
+  name       = %q
+  depends_on = [zillaforge_network.test]
+}
+`, net.HCL("test"), net.Name, otherName),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					// Verify networks list exists
-					resource.TestCheckResourceAttrSet("data.zillaforge_networks.test", "networks.#"),
-					// Verify filter was applied
-					resource.TestCheckResourceAttr("data.zillaforge_networks.test", "name", "private-network"),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.match", "name", net.Name),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.match", true),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.other_name", "name", otherName),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.other_name", false),
 				),
 			},
 		},
 	})
 }
 
-const testAccNetworkDataSourceConfig_name = `
-data "zillaforge_networks" "test" {
-  name = "private-network"
-}
-`
-
-// T037: Test status filter.
+// T037: Test status filter with matching and non-matching status exclusion.
 func TestAccNetworkDataSource_statusFilter(t *testing.T) {
+	net := acceptancetest.NewTestNetwork("ds-status")
+
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: testAccNetworkDataSourceConfig_status,
+				Config: net.HCL("test") + `
+data "zillaforge_networks" "match" {
+  status     = "ACTIVE"
+  depends_on = [zillaforge_network.test]
+}
+
+data "zillaforge_networks" "other_status" {
+  status     = "ERROR"
+  depends_on = [zillaforge_network.test]
+}
+`,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					// Verify networks list exists
-					resource.TestCheckResourceAttrSet("data.zillaforge_networks.test", "networks.#"),
-					// Verify filter was applied
-					resource.TestCheckResourceAttr("data.zillaforge_networks.test", "status", "ACTIVE"),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.match", "status", "ACTIVE"),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.match", true),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.other_status", "status", "ERROR"),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.other_status", false),
 				),
 			},
 		},
 	})
 }
 
-const testAccNetworkDataSourceConfig_status = `
-data "zillaforge_networks" "test" {
-  status = "ACTIVE"
-}
-`
-
-// T038: Test multiple filters with AND logic.
+// T038: Test multiple filters with AND logic, varying one filter at a time while both stay set.
 func TestAccNetworkDataSource_multipleFilters(t *testing.T) {
+	net := acceptancetest.NewTestNetwork("ds-multi")
+	otherName := net.Name + "-other"
+
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t, provider.RequireNetworks(1)) },
+		PreCheck:                 func() { provider.TestAccPreCheckWithRequirements(t) },
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: testAccNetworkDataSourceConfig_multiple,
+				Config: fmt.Sprintf(`%s
+data "zillaforge_networks" "match" {
+  name       = %q
+  status     = "ACTIVE"
+  depends_on = [zillaforge_network.test]
+}
+
+data "zillaforge_networks" "other_name" {
+  name       = %q
+  status     = "ACTIVE"
+  depends_on = [zillaforge_network.test]
+}
+
+data "zillaforge_networks" "other_status" {
+  name       = %q
+  status     = "ERROR"
+  depends_on = [zillaforge_network.test]
+}
+`, net.HCL("test"), net.Name, otherName, net.Name),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					// Verify networks list exists
-					resource.TestCheckResourceAttrSet("data.zillaforge_networks.test", "networks.#"),
-					// Verify all filters were applied
-					resource.TestCheckResourceAttr("data.zillaforge_networks.test", "name", "dmz"),
-					resource.TestCheckResourceAttr("data.zillaforge_networks.test", "status", "ACTIVE"),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.match", "name", net.Name),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.match", "status", "ACTIVE"),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.match", true),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.other_name", "name", otherName),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.other_name", "status", "ACTIVE"),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.other_name", false),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.other_status", "name", net.Name),
+					resource.TestCheckResourceAttr("data.zillaforge_networks.other_status", "status", "ERROR"),
+					testAccCheckNetworkDataSourceContainsID("data.zillaforge_networks.other_status", false),
 				),
 			},
 		},
 	})
 }
-
-const testAccNetworkDataSourceConfig_multiple = `
-data "zillaforge_networks" "test" {
-  name   = "dmz"
-  status = "ACTIVE"
-}
-`
 
 // T039: Test empty results when no matches found.
 func TestAccNetworkDataSource_emptyResults(t *testing.T) {
@@ -119,9 +196,7 @@ func TestAccNetworkDataSource_emptyResults(t *testing.T) {
 			{
 				Config: testAccNetworkDataSourceConfig_empty,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					// Verify networks list exists (empty list, not null)
-					resource.TestCheckResourceAttrSet("data.zillaforge_networks.test", "networks.#"),
-					// Verify filter was applied
+					resource.TestCheckResourceAttr("data.zillaforge_networks.test", "networks.#", "0"),
 					resource.TestCheckResourceAttr("data.zillaforge_networks.test", "name", "non-existent-network-xyz"),
 				),
 			},

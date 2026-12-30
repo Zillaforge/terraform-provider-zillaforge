@@ -1,0 +1,37 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+### Permissions and Platform Notes
+
+- **Tenant administrator required**: ZillaForge VPS allows only tenant administrators to create, update, or delete project networks.
+- **Read-only `router_id`**: On deployments using network bonding mode, the platform automatically creates and deletes a router for each network and exposes its ID as read-only `router_id`. If platform router cleanup fails during network deletion, the bonding router may remain in the project and continue consuming router quota.
+- **Replacement behavior**: `name` and `description` are updated in place. Changing `cidr` or `gateway` replaces the network. If a configured `cidr` or `gateway` on an existing network is unknown at plan time, Terraform plans a replacement; for an unused network without `create_before_destroy`, the existing network may be destroyed before a deferred value is validated.
+- **Replacing a network with attached servers**: Replacing a network in the default destroy-before-create order fails safely with HTTP `409` while servers are attached. Set `lifecycle { create_before_destroy = true }` on `zillaforge_network` so Terraform creates the replacement network, moves attached `zillaforge_server` resources in place, and then deletes the old network. This requires omitting `ip_address` on the server's `network_attachment` (remove `ip_address` before replacing the network) and requires free quota for one additional network and router during the transition. If deleting the old network still fails with HTTP `409` because residual server ports are awaiting platform cleanup, state is preserved and a later `terraform apply` deletes the old network without changing the server or the new network.
+- **Failed creates and leftovers**: If creation fails or returns no network ID, no network is stored in state, but a network or router may have been partially provisioned before the failure. Check the project for leftover networks or routers and import or delete them before retrying.
+- **Cannot clear `description`**: Omitting `description` retains the existing remote value, and setting `description = ""` is rejected because the underlying SDK omits empty strings on update.
+- **Default network cannot be imported**: Importing the project's default network is rejected because projects cannot modify or delete it. Use the `data.zillaforge_networks` data source to reference the default network.
+- **`ERROR` status handling**: If a network enters `ERROR` status (for example, if deleted directly in the underlying infrastructure layer), Terraform keeps it in state with status `ERROR` and does not automatically plan replacement. Use `terraform apply -replace` to recreate it.
+
+{{ if .HasExample -}}
+## Example Usage
+
+{{ tffile .ExampleFile }}
+{{- end }}
+
+{{ .SchemaMarkdown | trimspace }}
+
+{{ if .HasImport -}}
+## Import
+
+Import is supported using the following syntax:
+
+{{ codefile "shell" .ImportFile }}
+{{- end }}

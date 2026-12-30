@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Zillaforge/terraform-provider-zillaforge/internal/acceptancetest"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/provider"
 	"github.com/Zillaforge/terraform-provider-zillaforge/internal/vps/helper"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -19,11 +20,11 @@ func TestAccVolumeStack_FullLifecycle(t *testing.T) {
 	volType := testAccVolumePrerequisites(t,
 		provider.RequireFlavors(),
 		provider.RequireImages(),
-		provider.RequireNetworks(1),
 	)
 	prefix := fmt.Sprintf("tf-acc-volstack-%d", time.Now().UnixNano()%100000)
 	srvName := prefix + "-srv"
-	cfg := testAccVolumeStackConfig(prefix, srvName, volType)
+	net := acceptancetest.NewTestNetwork("volume-stack")
+	cfg := testAccVolumeStackConfig(net.HCL("test"), prefix, srvName, volType)
 
 	var serverID, volumeID string
 
@@ -33,7 +34,6 @@ func TestAccVolumeStack_FullLifecycle(t *testing.T) {
 				provider.RequireFlavors(),
 				provider.RequireVolumeTypes(),
 				provider.RequireImages(),
-				provider.RequireNetworks(1),
 			)
 		},
 		ProtoV6ProviderFactories: provider.TestAccProtoV6ProviderFactories,
@@ -91,12 +91,11 @@ func TestAccVolumeStack_FullLifecycle(t *testing.T) {
 	})
 }
 
-func testAccVolumeStackConfig(prefix, srvName, volType string) string {
+func testAccVolumeStackConfig(netHCL, prefix, srvName, volType string) string {
 	return fmt.Sprintf(`
 data "zillaforge_flavors" "test" {}
 data "zillaforge_images" "test" {}
-data "zillaforge_networks" "test" {}
-
+%s
 resource "zillaforge_security_group" "sg" {
   name = "%s-sg"
 }
@@ -109,7 +108,7 @@ resource "zillaforge_server" "test" {
   wait_for_deleted = true
 
   network_attachment {
-    network_id         = data.zillaforge_networks.test.networks[0].id
+    network_id         = zillaforge_network.test.id
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
@@ -130,5 +129,5 @@ data "zillaforge_volumes" "by_id" {
 
   depends_on = [zillaforge_volume_attachment.test]
 }
-`, prefix, srvName, prefix, volType)
+`, netHCL, prefix, srvName, prefix, volType)
 }

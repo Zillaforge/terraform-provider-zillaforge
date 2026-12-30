@@ -321,6 +321,7 @@ func (p *ZillaforgeProvider) Resources(ctx context.Context) []func() resource.Re
 	return []func() resource.Resource{
 		vps_resource.NewFloatingIPResource,
 		vps_resource.NewKeypairResource,
+		vps_resource.NewNetworkResource,
 		vps_resource.NewSecurityGroupResource,
 		vps_resource.NewServerResource,
 		vps_resource.NewVolumeResource,

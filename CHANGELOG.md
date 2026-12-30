@@ -18,6 +18,7 @@ DOCUMENTATION:
 
 FEATURES:
 
+- Add `zillaforge_network` resource to manage ZillaForge VPS project networks. Supports creation (requiring tenant administrator permissions), in-place `name` and `description` updates, replacement on `cidr` or `gateway` changes, deletion, import by ID (rejecting the project's default network), IPv4 network CIDR / gateway-in-CIDR validation, and drift handling (`404`/`DELETED` removal, `DELETING`/`ERROR` retention).
 - Add `zillaforge_images` data source to query VRM image tags (repository:tag). Supports filters: `repository`, `tag`, and `tag_pattern`. Includes acceptance tests and generated documentation.- Add `zillaforge_floating_ip` resource to manage floating IP addresses. Supports allocation, update (name/description), deletion, and import operations. Floating IPs are public IPv4 addresses from a shared pool.
 - Add `zillaforge_floating_ips` data source to query existing floating IPs. Supports client-side filtering by `id`, `name`, `ip_address`, and `status` with AND logic. Returns a list of matching floating IPs sorted by ID.
 - Add `zillaforge_volume` resource to manage VPS block storage volumes with create, read, in-place metadata update and size extension, delete waiting on confirmed HTTP `404`, import, configurable timeouts, and plan/apply protection against shrinking, type changes, and clearing descriptions.

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	vpscommon "github.com/Zillaforge/cloud-sdk/models/vps/common"
 	floatingipmodels "github.com/Zillaforge/cloud-sdk/models/vps/floatingips"
 	keypairsmodels "github.com/Zillaforge/cloud-sdk/models/vps/keypairs"
+	networksmodels "github.com/Zillaforge/cloud-sdk/models/vps/networks"
 	sgmodels "github.com/Zillaforge/cloud-sdk/models/vps/securitygroups"
 	servermodels "github.com/Zillaforge/cloud-sdk/models/vps/servers"
 	volumesmodels "github.com/Zillaforge/cloud-sdk/models/vps/volumes"
@@ -136,21 +138,25 @@ type mockVPSAPI struct {
 	override                         func(w http.ResponseWriter, r *http.Request) bool
 	createStatus                     servermodels.ServerStatus
 	createEmptyNICs                  bool
+	networks                         map[string]*networksmodels.Network
+	networkAssignRouter              bool
 }
 
 func newMockVPSAPI(t *testing.T) *mockVPSAPI {
 	t.Helper()
 	m := &mockVPSAPI{
-		t:                  t,
-		servers:            make(map[string]*servermodels.Server),
-		serverNICs:         make(map[string][]*servermodels.ServerNIC),
-		floatingIPs:        make(map[string]*floatingipmodels.FloatingIP),
-		keypairs:           make(map[string]*keypairsmodels.Keypair),
-		securityGroups:     make(map[string]*sgmodels.SecurityGroup),
-		volumes:            make(map[string]*volumesmodels.Volume),
-		volumeOps:          make(map[string]*mockVolumeTransition),
-		volumeHasSnapshots: make(map[string]bool),
-		createStatus:       servermodels.ServerStatusActive,
+		t:                   t,
+		servers:             make(map[string]*servermodels.Server),
+		serverNICs:          make(map[string][]*servermodels.ServerNIC),
+		floatingIPs:         make(map[string]*floatingipmodels.FloatingIP),
+		keypairs:            make(map[string]*keypairsmodels.Keypair),
+		securityGroups:      make(map[string]*sgmodels.SecurityGroup),
+		volumes:             make(map[string]*volumesmodels.Volume),
+		volumeOps:           make(map[string]*mockVolumeTransition),
+		volumeHasSnapshots:  make(map[string]bool),
+		createStatus:        servermodels.ServerStatusActive,
+		networks:            make(map[string]*networksmodels.Network),
+		networkAssignRouter: true,
 	}
 	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
 	t.Cleanup(m.server.Close)
@@ -287,6 +293,8 @@ func (m *mockVPSAPI) handle(w http.ResponseWriter, r *http.Request) {
 		m.handleSecurityGroupsLocked(w, r, parts, bodyBytes)
 	case "volumes":
 		m.handleVolumesLocked(w, r, parts, bodyBytes)
+	case "networks":
+		m.handleNetworksLocked(w, r, parts, bodyBytes)
 	default:
 		writeVPSNotFound(w, "unknown resource: "+parts[0])
 	}
@@ -1267,6 +1275,135 @@ func (m *mockVPSAPI) handleSecurityGroupsLocked(w http.ResponseWriter, r *http.R
 	writeVPSNotFound(w, "unsupported security group route")
 }
 
+func (m *mockVPSAPI) handleNetworksLocked(w http.ResponseWriter, r *http.Request, parts []string, body []byte) {
+	// GET /networks
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		nameFilter := r.URL.Query().Get("name")
+		statusFilter := r.URL.Query().Get("status")
+		ids := make([]string, 0, len(m.networks))
+		for id := range m.networks {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		list := make([]*networksmodels.Network, 0, len(ids))
+		for _, id := range ids {
+			net := *m.networks[id]
+			if nameFilter != "" && net.Name != nameFilter {
+				continue
+			}
+			if statusFilter != "" && net.Status != statusFilter {
+				continue
+			}
+			list = append(list, &net)
+		}
+		writeJSON(w, http.StatusOK, networksmodels.NetworkListResponse{Networks: list})
+		return
+	}
+
+	// POST /networks
+	if len(parts) == 1 && r.Method == http.MethodPost {
+		var req networksmodels.NetworkCreateRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+			return
+		}
+		if req.RouterID != "" && m.networkAssignRouter {
+			writeVPSError(w, http.StatusConflict, 15000009, "router_id cannot be specified when network_bonding_mode is enabled")
+			return
+		}
+		id := m.nextUUID('7')
+		gateway := req.Gateway
+		if gateway == "" && req.CIDR != "" {
+			if p, err := netip.ParsePrefix(req.CIDR); err == nil && p.Addr().Is4() {
+				gateway = p.Masked().Addr().Next().String()
+			}
+		}
+		routerID := ""
+		if m.networkAssignRouter {
+			routerID = m.nextUUID('6')
+		}
+		net := &networksmodels.Network{
+			ID:          id,
+			Name:        req.Name,
+			Description: req.Description,
+			CIDR:        req.CIDR,
+			Gateway:     gateway,
+			RouterID:    routerID,
+			Bonding:     routerID != "",
+			ProjectID:   testProjectID,
+			Status:      "ACTIVE",
+			CreatedAt:   "2026-01-01T00:00:00Z",
+			UpdatedAt:   "2026-01-01T00:00:00Z",
+		}
+		m.networks[id] = net
+		writeJSON(w, http.StatusCreated, net)
+		return
+	}
+
+	if len(parts) == 2 {
+		id := parts[1]
+		switch r.Method {
+		case http.MethodGet:
+			net, ok := m.networks[id]
+			if !ok {
+				writeVPSNotFound(w, "network not found")
+				return
+			}
+			writeJSON(w, http.StatusOK, net)
+			return
+		case http.MethodPut:
+			net, ok := m.networks[id]
+			if !ok {
+				writeVPSNotFound(w, "network not found")
+				return
+			}
+			if net.IsDefault {
+				writeVPSError(w, http.StatusForbidden, 15000003, "cannot modify default network")
+				return
+			}
+			var req struct {
+				Name        *string `json:"name"`
+				Description *string `json:"description"`
+			}
+			if err := json.Unmarshal(body, &req); err != nil {
+				writeVPSError(w, http.StatusBadRequest, 15000002, err.Error())
+				return
+			}
+			if req.Name != nil {
+				net.Name = *req.Name
+			}
+			if req.Description != nil {
+				net.Description = *req.Description
+			}
+			writeJSON(w, http.StatusOK, net)
+			return
+		case http.MethodDelete:
+			net, ok := m.networks[id]
+			if !ok {
+				writeVPSNotFound(w, "network not found")
+				return
+			}
+			if net.IsDefault {
+				writeVPSError(w, http.StatusForbidden, 15000003, "cannot delete default network")
+				return
+			}
+			for srvID, nics := range m.serverNICs {
+				for _, nic := range nics {
+					if nic.NetworkID == id {
+						writeVPSError(w, http.StatusConflict, 15000009, fmt.Sprintf("network %s is in use by server %s", id, srvID))
+						return
+					}
+				}
+			}
+			delete(m.networks, id)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+
+	writeVPSNotFound(w, "unsupported network route")
+}
+
 type tfStateInstance struct {
 	IndexKey   interface{}            `json:"index_key,omitempty"`
 	Status     string                 `json:"status,omitempty"`
@@ -1627,6 +1764,11 @@ resource "zillaforge_security_group" "sg" {
   description = "p2 security group"
 }
 
+resource "zillaforge_network" "net" {
+  name = "p2-net"
+  cidr = "10.60.0.0/24"
+}
+
 resource "zillaforge_server" "srv" {
   name      = "p2-srv"
   flavor_id = %q
@@ -1644,12 +1786,14 @@ resource "zillaforge_server" "srv" {
 		fipID, _ := st.findAttrs("zillaforge_floating_ip", "fip")["id"].(string)
 		kpID, _ := st.findAttrs("zillaforge_keypair", "kp")["id"].(string)
 		sgID, _ := st.findAttrs("zillaforge_security_group", "sg")["id"].(string)
+		netID, _ := st.findAttrs("zillaforge_network", "net")["id"].(string)
 
-		// Externally delete floating IP, keypair, and security group while server remains ACTIVE.
+		// Externally delete floating IP, keypair, security group, and network while server remains ACTIVE.
 		api.mu.Lock()
 		delete(api.floatingIPs, fipID)
 		delete(api.keypairs, kpID)
 		delete(api.securityGroups, sgID)
+		delete(api.networks, netID)
 		api.mu.Unlock()
 
 		tf.mustRun("apply", "-refresh-only", "-auto-approve")
@@ -1662,6 +1806,9 @@ resource "zillaforge_server" "srv" {
 		}
 		if after.findAttrs("zillaforge_security_group", "sg") != nil {
 			t.Fatal("expected deleted security group to be removed from state")
+		}
+		if after.findAttrs("zillaforge_network", "net") != nil {
+			t.Fatal("expected deleted network to be removed from state")
 		}
 		if after.findAttrs("zillaforge_server", "srv") == nil {
 			t.Fatal("expected active server to remain in state")
@@ -1916,7 +2063,7 @@ resource "zillaforge_server" "srv" {
 }
 
 // ---------------------------------------------------------------------------
-// P3: Delete 404 idempotency for all 4 managed resources
+// P3: Delete 404 idempotency for all 5 managed resources
 // ---------------------------------------------------------------------------
 
 func TestDriftLoopback_P3_Delete404IdempotencyAllResources(t *testing.T) {
@@ -1936,6 +2083,11 @@ resource "zillaforge_keypair" "kp" {
 resource "zillaforge_security_group" "sg" {
   name        = "p3-sg"
   description = "p3 security group"
+}
+
+resource "zillaforge_network" "net" {
+  name = "p3-net"
+  cidr = "10.61.0.0/24"
 }
 
 resource "zillaforge_server" "srv" {
@@ -2168,6 +2320,11 @@ resource "zillaforge_security_group" "sg" {
   description = "p5 sg"
 }
 
+resource "zillaforge_network" "net" {
+  name = "p5-net"
+  cidr = "10.62.0.0/24"
+}
+
 resource "zillaforge_server" "srv" {
   name      = "p5-srv"
   flavor_id = %q
@@ -2181,8 +2338,8 @@ resource "zillaforge_server" "srv" {
 `, testFlavorID, testImageID, testNetworkID, testSGID))
 
 				tf.mustRun("apply", "-auto-approve")
-				if got := tf.readState().resourceCount(); got != 4 {
-					t.Fatalf("expected 4 resources in state, got %d", got)
+				if got := tf.readState().resourceCount(); got != 5 {
+					t.Fatalf("expected 5 resources in state, got %d", got)
 				}
 
 				// Inject auth error on VPS GETs (Read).
@@ -2197,8 +2354,8 @@ resource "zillaforge_server" "srv" {
 				if code == 0 {
 					t.Fatalf("expected non-zero exit on Read HTTP %d", status)
 				}
-				if got := tf.readState().resourceCount(); got != 4 {
-					t.Fatalf("expected all 4 resources preserved after Read HTTP %d, got %d", status, got)
+				if got := tf.readState().resourceCount(); got != 5 {
+					t.Fatalf("expected all 5 resources preserved after Read HTTP %d, got %d", status, got)
 				}
 
 				// Inject auth error on VPS DELETEs while Read returns 200.
@@ -2213,8 +2370,8 @@ resource "zillaforge_server" "srv" {
 				if code == 0 {
 					t.Fatalf("expected non-zero exit on Delete HTTP %d", status)
 				}
-				if got := tf.readState().resourceCount(); got != 4 {
-					t.Fatalf("expected all 4 resources preserved after Delete HTTP %d, got %d", status, got)
+				if got := tf.readState().resourceCount(); got != 5 {
+					t.Fatalf("expected all 5 resources preserved after Delete HTTP %d, got %d", status, got)
 				}
 			})
 		}
@@ -2642,7 +2799,7 @@ resource "zillaforge_server" "srv" {
 }
 
 // ---------------------------------------------------------------------------
-// ImportState 404 rejection for all 4 managed resources
+// ImportState 404 rejection for all 5 managed resources
 // ---------------------------------------------------------------------------
 
 func TestDriftLoopback_Import404RejectionAllResources(t *testing.T) {
@@ -2693,6 +2850,16 @@ resource "zillaforge_keypair" "imported" {
 			hcl: `
 resource "zillaforge_security_group" "imported" {
   name = "imp-sg"
+}
+`,
+		},
+		{
+			name: "network",
+			addr: "zillaforge_network.imported",
+			hcl: `
+resource "zillaforge_network" "imported" {
+  name = "imp-net"
+  cidr = "10.63.0.0/24"
 }
 `,
 		},

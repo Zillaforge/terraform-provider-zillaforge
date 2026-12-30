@@ -4,6 +4,8 @@
 package provider
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"sort"
 	"testing"
@@ -39,11 +41,9 @@ func TestAccPreCheck(t *testing.T) {
 	TestAccPreCheckWithRequirements(t)
 }
 
-// TestAccProjectClient constructs a live SDK ProjectClient using the same environment variables
-// and regional endpoint resolution as the provider and acceptance precheck.
-func TestAccProjectClient(t *testing.T) *cloudsdk.ProjectClient {
-	t.Helper()
-
+// NewTestAccProjectClient initializes an SDK ProjectClient using the same
+// environment variables as the provider configuration.
+func NewTestAccProjectClient(ctx context.Context) (*cloudsdk.ProjectClient, error) {
 	region := os.Getenv("ZILLAFORGE_REGION")
 	if region == "" {
 		region = "legacy"
@@ -54,21 +54,34 @@ func TestAccProjectClient(t *testing.T) *cloudsdk.ProjectClient {
 		os.Getenv("ZILLAFORGE_IDENTITY_ENDPOINT"),
 	)
 	if err != nil {
-		t.Fatalf("resolve acceptance endpoints: %v", err)
+		return nil, err
 	}
 	apiKey := os.Getenv("ZILLAFORGE_API_KEY")
+	if apiKey == "" {
+		return nil, fmt.Errorf("ZILLAFORGE_API_KEY is not set")
+	}
 	projectIDOrCode := os.Getenv("ZILLAFORGE_PROJECT_ID")
 	if projectIDOrCode == "" {
 		projectIDOrCode = os.Getenv("ZILLAFORGE_PROJECT_SYS_CODE")
 	}
-
-	client, err := cloudsdk.NewWithIdentityURL(apiEndpoint, identityEndpoint, apiKey)
-	if err != nil {
-		t.Fatalf("create acceptance SDK client: %v", err)
+	if projectIDOrCode == "" {
+		return nil, fmt.Errorf("ZILLAFORGE_PROJECT_ID or ZILLAFORGE_PROJECT_SYS_CODE must be set")
 	}
-	proj, err := client.Project(t.Context(), projectIDOrCode)
+	sdkClient, err := cloudsdk.NewWithIdentityURL(apiEndpoint, identityEndpoint, apiKey)
 	if err != nil {
-		t.Fatalf("open acceptance project %q: %v", projectIDOrCode, err)
+		return nil, err
+	}
+	return sdkClient.Project(ctx, projectIDOrCode)
+}
+
+// TestAccProjectClient constructs a live SDK ProjectClient using the same environment variables
+// and regional endpoint resolution as the provider and acceptance precheck.
+func TestAccProjectClient(t *testing.T) *cloudsdk.ProjectClient {
+	t.Helper()
+
+	proj, err := NewTestAccProjectClient(t.Context())
+	if err != nil {
+		t.Fatalf("create acceptance project client: %v", err)
 	}
 	return proj
 }

@@ -1,0 +1,105 @@
+---
+page_title: "zillaforge_network Resource - zillaforge"
+subcategory: ""
+description: |-
+  Manages virtual networks in ZillaForge VPS. Supports creating project networks with an IPv4 CIDR and optional gateway and description, updating name and description in place, replacing immutable cidr or gateway values, deleting unused networks, and importing non-default networks by ID.
+---
+
+# zillaforge_network (Resource)
+
+Manages virtual networks in ZillaForge VPS. Supports creating project networks with an IPv4 CIDR and optional gateway and description, updating `name` and `description` in place, replacing immutable `cidr` or `gateway` values, deleting unused networks, and importing non-default networks by ID.
+
+### Permissions and Platform Notes
+
+- **Tenant administrator required**: ZillaForge VPS allows only tenant administrators to create, update, or delete project networks.
+- **Read-only `router_id`**: On deployments using network bonding mode, the platform automatically creates and deletes a router for each network and exposes its ID as read-only `router_id`. If platform router cleanup fails during network deletion, the bonding router may remain in the project and continue consuming router quota.
+- **Replacement behavior**: `name` and `description` are updated in place. Changing `cidr` or `gateway` replaces the network. If a configured `cidr` or `gateway` on an existing network is unknown at plan time, Terraform plans a replacement; for an unused network without `create_before_destroy`, the existing network may be destroyed before a deferred value is validated.
+- **Replacing a network with attached servers**: Replacing a network in the default destroy-before-create order fails safely with HTTP `409` while servers are attached. Set `lifecycle { create_before_destroy = true }` on `zillaforge_network` so Terraform creates the replacement network, moves attached `zillaforge_server` resources in place, and then deletes the old network. This requires omitting `ip_address` on the server's `network_attachment` (remove `ip_address` before replacing the network) and requires free quota for one additional network and router during the transition. If deleting the old network still fails with HTTP `409` because residual server ports are awaiting platform cleanup, state is preserved and a later `terraform apply` deletes the old network without changing the server or the new network.
+- **Failed creates and leftovers**: If creation fails or returns no network ID, no network is stored in state, but a network or router may have been partially provisioned before the failure. Check the project for leftover networks or routers and import or delete them before retrying.
+- **Cannot clear `description`**: Omitting `description` retains the existing remote value, and setting `description = ""` is rejected because the underlying SDK omits empty strings on update.
+- **Default network cannot be imported**: Importing the project's default network is rejected because projects cannot modify or delete it. Use the `data.zillaforge_networks` data source to reference the default network.
+- **`ERROR` status handling**: If a network enters `ERROR` status (for example, if deleted directly in the underlying infrastructure layer), Terraform keeps it in state with status `ERROR` and does not automatically plan replacement. Use `terraform apply -replace` to recreate it.
+
+## Example Usage
+
+```terraform
+# Basic network (platform assigns gateway and bonding router automatically)
+resource "zillaforge_network" "basic" {
+  name = "app-network"
+  cidr = "10.10.0.0/24"
+}
+
+# Full network with explicit description and gateway
+resource "zillaforge_network" "full" {
+  name        = "backend-network"
+  cidr        = "10.20.0.0/24"
+  description = "Private network for backend services"
+  gateway     = "10.20.0.254"
+}
+
+# Network attached to a server with create_before_destroy for safe CIDR/gateway replacement.
+# Omit ip_address on network_attachment so the server can move to the replacement network
+# in place. Quota must allow one extra network and router during the transition. If deleting
+# the old network fails with HTTP 409 due to residual ports awaiting platform cleanup, run
+# `terraform apply` again once cleanup finishes.
+data "zillaforge_flavors" "available" {}
+
+data "zillaforge_images" "ubuntu" {
+  repository = "ubuntu"
+}
+
+resource "zillaforge_security_group" "web" {
+  name = "web-sg"
+}
+
+resource "zillaforge_network" "app" {
+  name = "managed-app-network"
+  cidr = "10.30.0.0/24"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "zillaforge_server" "web" {
+  name      = "web-01"
+  flavor_id = data.zillaforge_flavors.available.flavors[0].id
+  image_id  = data.zillaforge_images.ubuntu.images[0].id
+
+  network_attachment {
+    network_id         = zillaforge_network.app.id
+    primary            = true
+    security_group_ids = [zillaforge_security_group.web.id]
+  }
+}
+```
+
+<!-- schema generated by tfplugindocs -->
+## Schema
+
+### Required
+
+- `cidr` (String) IPv4 network CIDR block in canonical network-address form without host bits set (for example, `10.10.0.0/24`). **Immutable** — changing this value forces network replacement.
+- `name` (String) Human-readable name for the network. Must be non-empty. Can be updated in-place.
+
+### Optional
+
+- `description` (String) Optional description for the network. Must be non-empty when set (`""` is rejected and an existing description cannot be cleared through Terraform; omitting it keeps the existing remote value). Can be updated in-place.
+- `gateway` (String) Optional IPv4 gateway address within `cidr`. When omitted, the platform assigns a gateway automatically and removing it from configuration keeps the existing remote value. **Immutable** — changing a configured value forces network replacement.
+
+### Read-Only
+
+- `id` (String) Unique identifier for the network (UUID format). Assigned by the API upon creation.
+- `router_id` (String) Read-only ID of the router attached to this network (typically created automatically by the platform), or `null` when no router is attached. External changes to `router_id` do not trigger an update or replacement.
+- `status` (String) Current operational status of the network reported by the platform (for example, `ACTIVE`, `DELETING`, or `ERROR`). Networks in `ERROR` status remain in state without automatic replacement.
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+# Import an existing project network by its UUID.
+# Note: Importing the project's default network is not supported because
+# projects cannot modify or delete it; use data.zillaforge_networks instead.
+terraform import zillaforge_network.basic 12345678-1234-4123-8123-123456789abc
+```
