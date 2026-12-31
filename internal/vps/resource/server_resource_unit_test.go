@@ -163,7 +163,6 @@ func TestPendingInlineFIPHelpers(t *testing.T) {
 		obj1, d1 := types.ObjectValue(attrTypes, map[string]attr.Value{
 			"network_id":         types.StringValue("net-1"),
 			"ip_address":         types.StringNull(),
-			"primary":            types.BoolValue(true),
 			"security_group_ids": types.ListNull(types.StringType),
 			"floating_ip_id":     types.StringValue("fip-1"),
 			"floating_ip":        types.StringNull(),
@@ -171,7 +170,6 @@ func TestPendingInlineFIPHelpers(t *testing.T) {
 		obj2, d2 := types.ObjectValue(attrTypes, map[string]attr.Value{
 			"network_id":         types.StringValue("net-2"),
 			"ip_address":         types.StringNull(),
-			"primary":            types.BoolValue(false),
 			"security_group_ids": types.ListNull(types.StringType),
 			"floating_ip_id":     types.StringNull(),
 			"floating_ip":        types.StringNull(),
@@ -318,7 +316,6 @@ func TestServerResource_PersistPartialCreatedServerState(t *testing.T) {
 		{
 			NetworkID:        types.StringValue("net-1"),
 			IPAddress:        types.StringUnknown(),
-			Primary:          types.BoolValue(true),
 			SecurityGroupIDs: emptySGList,
 			FloatingIPID:     types.StringValue("fip-1"),
 			FloatingIP:       types.StringUnknown(),
@@ -443,55 +440,6 @@ func TestServerResource_PersistPartialCreatedServerState(t *testing.T) {
 		}
 		if stateOut.called {
 			t.Fatal("expected stateOut.Set not to be called for invalid server payload")
-		}
-	})
-}
-
-func TestResolveAttachmentPrimary(t *testing.T) {
-	t.Run("omitted primary defaults first attachment to true and others to false", func(t *testing.T) {
-		attachments := []resourcemodels.NetworkAttachmentModel{
-			{NetworkID: types.StringValue("net-1"), Primary: types.BoolUnknown()},
-			{NetworkID: types.StringValue("net-2"), Primary: types.BoolNull()},
-		}
-		hasExplicit := hasExplicitPrimaryAttachment(attachments)
-		if hasExplicit {
-			t.Fatal("expected hasExplicitPrimaryAttachment=false when all primary fields are unset")
-		}
-		if got := resolveAttachmentPrimary(attachments[0], 0, hasExplicit); !got.ValueBool() {
-			t.Fatalf("idx 0 primary = %v, want true", got)
-		}
-		if got := resolveAttachmentPrimary(attachments[1], 1, hasExplicit); got.ValueBool() {
-			t.Fatalf("idx 1 primary = %v, want false", got)
-		}
-	})
-
-	t.Run("explicit primary on second attachment keeps first attachment false", func(t *testing.T) {
-		attachments := []resourcemodels.NetworkAttachmentModel{
-			{NetworkID: types.StringValue("net-1"), Primary: types.BoolUnknown()},
-			{NetworkID: types.StringValue("net-2"), Primary: types.BoolValue(true)},
-		}
-		hasExplicit := hasExplicitPrimaryAttachment(attachments)
-		if !hasExplicit {
-			t.Fatal("expected hasExplicitPrimaryAttachment=true")
-		}
-		if got := resolveAttachmentPrimary(attachments[0], 0, hasExplicit); got.ValueBool() {
-			t.Fatalf("idx 0 primary = %v, want false", got)
-		}
-		if got := resolveAttachmentPrimary(attachments[1], 1, hasExplicit); !got.ValueBool() {
-			t.Fatalf("idx 1 primary = %v, want true", got)
-		}
-	})
-
-	t.Run("explicit false on first attachment is preserved", func(t *testing.T) {
-		attachments := []resourcemodels.NetworkAttachmentModel{
-			{NetworkID: types.StringValue("net-1"), Primary: types.BoolValue(false)},
-		}
-		hasExplicit := hasExplicitPrimaryAttachment(attachments)
-		if hasExplicit {
-			t.Fatal("expected hasExplicitPrimaryAttachment=false")
-		}
-		if got := resolveAttachmentPrimary(attachments[0], 0, hasExplicit); got.ValueBool() {
-			t.Fatalf("idx 0 primary = %v, want false", got)
 		}
 	})
 }

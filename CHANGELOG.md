@@ -16,6 +16,10 @@ DOCUMENTATION:
 
 ## 0.1.0 (Unreleased)
 
+BREAKING CHANGES:
+
+- Remove `primary` from `zillaforge_server` `network_attachment`. VPS has no primary NIC, so the value never had an effect. Delete the `primary` line from every `network_attachment` block, and any expression that reads it, but keep the existing block order. No server is changed or recreated, and existing state needs no manual edits.
+
 FEATURES:
 
 - Add `zillaforge_network` resource to manage ZillaForge VPS project networks. Supports creation (requiring tenant administrator permissions), in-place `name` and `description` updates, replacement on `cidr` or `gateway` changes, deletion, import by ID (rejecting the project's default network), IPv4 network CIDR / gateway-in-CIDR validation, and drift handling (`404`/`DELETED` removal, `DELETING`/`ERROR` retention).
@@ -24,3 +28,7 @@ FEATURES:
 - Add `zillaforge_volume` resource to manage VPS block storage volumes with create, read, in-place metadata update and size extension, delete waiting on confirmed HTTP `404`, import, configurable timeouts, and plan/apply protection against shrinking, type changes, and clearing descriptions.
 - Add `zillaforge_volume_attachment` resource to attach and detach VPS volumes from servers with server-scoped operations, volume-scoped drift detection, never-observed attachment protection, replacement via detach-then-attach, import by `<server_id>/<volume_id>`, and configurable timeouts.
 - Add `zillaforge_volumes` data source to list and filter VPS volumes by `id`, `name`, `status` (case-insensitive), and `type` with AND semantics, sorted by ID and including identifiable server attachments.
+
+BUG FIXES:
+
+- Fix a permanent plan diff on `zillaforge_server` when the network marked as `primary` did not have the lowest network ID.

@@ -1392,7 +1392,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = zillaforge_network.net.id
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1466,7 +1465,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = zillaforge_network.net.id
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1525,7 +1523,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = zillaforge_network.net.id
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1572,7 +1569,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = zillaforge_network.net.id
-    primary            = true
     security_group_ids = [%q]
   }
 }

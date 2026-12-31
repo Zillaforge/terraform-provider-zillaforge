@@ -68,7 +68,6 @@ resource "zillaforge_server" "web" {
 
   network_attachment {
     network_id         = zillaforge_network.app.id
-    primary            = true
     security_group_ids = [zillaforge_security_group.web.id]
   }
 }

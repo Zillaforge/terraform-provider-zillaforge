@@ -43,7 +43,6 @@ var (
 		AttributeTypes: map[string]tftypes.Type{
 			"network_id":         tftypes.String,
 			"ip_address":         tftypes.String,
-			"primary":            tftypes.Bool,
 			"security_group_ids": tftypes.List{ElementType: tftypes.String},
 			"floating_ip_id":     tftypes.String,
 			"floating_ip":        tftypes.String,
@@ -82,7 +81,6 @@ var (
 type protoAttachmentSpec struct {
 	NetworkID    string
 	IPAddress    *string
-	Primary      *bool
 	SGIDs        []string // nil => null list; empty slice => []
 	FloatingIPID *string
 	FloatingIP   *string
@@ -127,15 +125,6 @@ func makeProtoServerValue(spec protoServerSpec) tftypes.Value {
 			ipVal = tftypes.NewValue(tftypes.String, nil)
 		}
 
-		var primVal tftypes.Value
-		if a.Primary != nil {
-			primVal = tftypes.NewValue(tftypes.Bool, *a.Primary)
-		} else if spec.IsPlan {
-			primVal = tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
-		} else {
-			primVal = tftypes.NewValue(tftypes.Bool, false)
-		}
-
 		var sgVal tftypes.Value
 		if a.SGIDs == nil {
 			sgVal = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil)
@@ -168,7 +157,6 @@ func makeProtoServerValue(spec protoServerSpec) tftypes.Value {
 		attVals = append(attVals, tftypes.NewValue(protoNetworkAttachmentType, map[string]tftypes.Value{
 			"network_id":         tftypes.NewValue(tftypes.String, a.NetworkID),
 			"ip_address":         ipVal,
-			"primary":            primVal,
 			"security_group_ids": sgVal,
 			"floating_ip_id":     fipIDVal,
 			"floating_ip":        fipVal,
@@ -453,7 +441,6 @@ func decodeAttachmentsFromAttrs(t *testing.T, attrs map[string]tftypes.Value) []
 }
 
 func strPtr(s string) *string { return &s }
-func boolPtr(b bool) *bool    { return &b }
 
 func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 	t.Run("U1 happy path Create saves both pending_inline_fip_ids and default_security_group_ids", func(t *testing.T) {
@@ -472,7 +459,6 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			Attachments: []protoAttachmentSpec{
 				{
 					NetworkID:    testNetworkID,
-					Primary:      boolPtr(true),
 					SGIDs:        []string{},
 					FloatingIPID: strPtr(testFIPID1),
 				},
@@ -526,7 +512,6 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			Attachments: []protoAttachmentSpec{
 				{
 					NetworkID:    testNetworkID,
-					Primary:      boolPtr(true),
 					SGIDs:        []string{},
 					FloatingIPID: strPtr(testFIPID1),
 				},
@@ -577,7 +562,7 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			WaitForDeleted: true,
 			CreateTimeout:  "150ms",
 			Attachments: []protoAttachmentSpec{
-				{NetworkID: testNetworkID, Primary: boolPtr(true), SGIDs: []string{testSGID}},
+				{NetworkID: testNetworkID, SGIDs: []string{testSGID}},
 			},
 		})
 		if !hasErrorDiag(resp.Diagnostics) {
@@ -631,7 +616,7 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			WaitForActive:  true,
 			WaitForDeleted: true,
 			Attachments: []protoAttachmentSpec{
-				{NetworkID: testNetworkID, Primary: boolPtr(true), SGIDs: []string{testSGID}},
+				{NetworkID: testNetworkID, SGIDs: []string{testSGID}},
 			},
 		})
 		if !hasErrorDiag(resp.Diagnostics) {
@@ -710,7 +695,7 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID, Primary: boolPtr(true), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID, SGIDs: []string{testSGID}},
 				},
 			})
 			if !hasErrorDiag(resp.Diagnostics) {
@@ -767,7 +752,7 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			WaitForActive:  true,
 			WaitForDeleted: true,
 			Attachments: []protoAttachmentSpec{
-				{NetworkID: testNetworkID, Primary: boolPtr(true), SGIDs: []string{testSGID}},
+				{NetworkID: testNetworkID, SGIDs: []string{testSGID}},
 			},
 		})
 		if !hasErrorDiag(resp.Diagnostics) {
@@ -816,7 +801,7 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			WaitForActive:  true,
 			WaitForDeleted: true,
 			Attachments: []protoAttachmentSpec{
-				{NetworkID: testNetworkID, Primary: boolPtr(true), SGIDs: []string{testSGID}},
+				{NetworkID: testNetworkID, SGIDs: []string{testSGID}},
 			},
 		})
 		if !hasErrorDiag(resp.Diagnostics) {
@@ -868,13 +853,11 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			Attachments: []protoAttachmentSpec{
 				{
 					NetworkID:    testNetworkID,
-					Primary:      boolPtr(true),
 					SGIDs:        []string{},
 					FloatingIPID: strPtr(testFIPID1),
 				},
 				{
 					NetworkID:    testNetworkID2,
-					Primary:      boolPtr(false),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: strPtr(testFIPID2),
 				},
@@ -965,7 +948,6 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 				Attachments: []protoAttachmentSpec{
 					{
 						NetworkID:    testNetworkID,
-						Primary:      boolPtr(true),
 						SGIDs:        []string{},
 						FloatingIPID: strPtr(testFIPID1),
 					},
@@ -1029,7 +1011,6 @@ func TestServerResource_Create_PostCreateFailurePersistence(t *testing.T) {
 			Attachments: []protoAttachmentSpec{
 				{
 					NetworkID:    testNetworkID,
-					Primary:      boolPtr(true),
 					SGIDs:        []string{},
 					FloatingIPID: strPtr(testFIPID1),
 				},
@@ -1112,7 +1093,6 @@ func TestServerResource_Read_NIC404RecheckAndSeeding(t *testing.T) {
 				{
 					NetworkID:    testNetworkID,
 					IPAddress:    strPtr("10.0.0.10"),
-					Primary:      boolPtr(true),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: strPtr(testFIPID1),
 					FloatingIP:   strPtr("203.0.113.11"),
@@ -1486,14 +1466,12 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				{
 					NetworkID:    testNetworkID,
 					IPAddress:    strPtr("10.0.0.10"),
-					Primary:      boolPtr(true),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: fip1,
 				},
 				{
 					NetworkID:    testNetworkID2,
 					IPAddress:    strPtr("10.0.0.11"),
-					Primary:      boolPtr(false),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: fip2,
 				},
@@ -1553,14 +1531,12 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				{
 					NetworkID:    testNetworkID,
 					IPAddress:    strPtr("10.0.0.10"),
-					Primary:      boolPtr(true),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: strPtr(testFIPID1),
 				},
 				{
 					NetworkID: testNetworkID2,
 					IPAddress: strPtr("10.0.0.11"),
-					Primary:   boolPtr(false),
 					SGIDs:     []string{testSGID},
 				},
 			},
@@ -1673,14 +1649,12 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 						{
 							NetworkID:    testNetworkID,
 							IPAddress:    strPtr("10.0.0.10"),
-							Primary:      boolPtr(true),
 							SGIDs:        []string{testSGID},
 							FloatingIPID: strPtr(testFIPID1),
 						},
 						{
 							NetworkID: testNetworkID2,
 							IPAddress: strPtr("10.0.0.11"),
-							Primary:   boolPtr(false),
 							SGIDs:     []string{testSGID},
 						},
 					},
@@ -1739,14 +1713,12 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				{
 					NetworkID:    testNetworkID,
 					IPAddress:    strPtr("10.0.0.10"),
-					Primary:      boolPtr(true),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: strPtr(testFIPID1),
 				},
 				{
 					NetworkID: testNetworkID2,
 					IPAddress: strPtr("10.0.0.11"),
-					Primary:   boolPtr(false),
 					SGIDs:     []string{testSGID},
 				},
 			},
@@ -1795,13 +1767,11 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				{
 					NetworkID: testNetworkID,
 					IPAddress: strPtr("10.0.0.10"),
-					Primary:   boolPtr(true),
 					SGIDs:     []string{testSGID},
 				},
 				{
 					NetworkID:    testNetworkID2,
 					IPAddress:    strPtr("10.0.0.11"),
-					Primary:      boolPtr(false),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: strPtr(testFIPID2),
 				},
@@ -1852,14 +1822,12 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				{
 					NetworkID:    testNetworkID,
 					IPAddress:    strPtr("10.0.0.10"),
-					Primary:      boolPtr(true),
 					SGIDs:        []string{testSGID},
 					FloatingIPID: strPtr(testFIPID2),
 				},
 				{
 					NetworkID: testNetworkID2,
 					IPAddress: strPtr("10.0.0.11"),
-					Primary:   boolPtr(false),
 					SGIDs:     []string{testSGID},
 				},
 			},
@@ -1907,7 +1875,6 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				{
 					NetworkID: testNetworkID2,
 					IPAddress: strPtr("10.0.0.11"),
-					Primary:   boolPtr(true),
 					SGIDs:     []string{testSGID},
 				},
 			},
@@ -1977,13 +1944,11 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					{
 						NetworkID: testNetworkID,
 						IPAddress: strPtr("10.0.0.10"),
-						Primary:   boolPtr(true),
 						SGIDs:     []string{testSGID},
 					},
 					{
 						NetworkID:    testNetworkID2,
 						IPAddress:    strPtr("10.0.0.11"),
-						Primary:      boolPtr(false),
 						SGIDs:        []string{testSGID},
 						FloatingIPID: strPtr(testFIPID1),
 					},
@@ -2042,7 +2007,6 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					{
 						NetworkID:    testNetworkID2,
 						IPAddress:    strPtr("10.0.0.11"),
-						Primary:      boolPtr(true),
 						SGIDs:        []string{testSGID},
 						FloatingIPID: strPtr(testFIPID1),
 					},
@@ -2100,8 +2064,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 				},
 			}
 
@@ -2147,7 +2111,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 				},
 			}
 
@@ -2216,7 +2180,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 							WaitForActive:  true,
 							WaitForDeleted: true,
 							Attachments: []protoAttachmentSpec{
-								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 							},
 						}
 					} else {
@@ -2229,8 +2193,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 							WaitForActive:  true,
 							WaitForDeleted: true,
 							Attachments: []protoAttachmentSpec{
-								{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+								{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 							},
 						}
 					}
@@ -2297,8 +2261,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
 				},
 			}
 
@@ -2358,7 +2322,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 							WaitForActive:  true,
 							WaitForDeleted: true,
 							Attachments: []protoAttachmentSpec{
-								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 							},
 						}
 					} else {
@@ -2371,8 +2335,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 							WaitForActive:  true,
 							WaitForDeleted: true,
 							Attachments: []protoAttachmentSpec{
-								{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+								{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+								{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 							},
 						}
 					}
@@ -2427,9 +2391,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1), FloatingIP: strPtr("203.0.113.21")},
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1), FloatingIP: strPtr("203.0.113.21")},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 				},
 			})
 			priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -2448,9 +2412,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 				},
 			}
 
@@ -2501,9 +2465,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1), FloatingIP: strPtr("203.0.113.21")},
-					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1), FloatingIP: strPtr("203.0.113.21")},
+					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 				},
 			})
 			priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -2522,8 +2486,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 				},
 			}
 
@@ -2575,9 +2539,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					WaitForActive:  true,
 					WaitForDeleted: true,
 					Attachments: []protoAttachmentSpec{
-						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 					},
 				})
 				priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -2592,9 +2556,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					WaitForActive:  true,
 					WaitForDeleted: true,
 					Attachments: []protoAttachmentSpec{
-						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 					},
 				}
 
@@ -2642,9 +2606,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					WaitForActive:  true,
 					WaitForDeleted: true,
 					Attachments: []protoAttachmentSpec{
-						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 					},
 				})
 				priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -2659,8 +2623,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					WaitForActive:  true,
 					WaitForDeleted: true,
 					Attachments: []protoAttachmentSpec{
-						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 					},
 				}
 
@@ -2734,7 +2698,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
 				},
 			}
 
@@ -2806,9 +2770,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 						WaitForActive:  true,
 						WaitForDeleted: true,
 						Attachments: []protoAttachmentSpec{
-							{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: stateBFIPID, FloatingIP: stateBFIPAddr},
-							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: stateBFIPID, FloatingIP: stateBFIPAddr},
+							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 						},
 					})
 					priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -2826,7 +2790,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 						WaitForActive:  true,
 						WaitForDeleted: true,
 						Attachments: []protoAttachmentSpec{
-							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 						},
 					}
 
@@ -2882,7 +2846,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
 				},
 			}
 
@@ -2949,7 +2913,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
 				},
 			}
 
@@ -2991,7 +2955,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 				},
 			}
 
@@ -3084,9 +3048,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 						WaitForActive:  true,
 						WaitForDeleted: true,
 						Attachments: []protoAttachmentSpec{
-							{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 						},
 					})
 					priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -3101,8 +3065,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 						WaitForActive:  true,
 						WaitForDeleted: true,
 						Attachments: []protoAttachmentSpec{
-							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 						},
 					}
 
@@ -3185,9 +3149,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1), FloatingIP: strPtr("203.0.113.21")},
-					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1), FloatingIP: strPtr("203.0.113.21")},
+					{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 				},
 			})
 			priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -3205,7 +3169,7 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 				WaitForActive:  true,
 				WaitForDeleted: true,
 				Attachments: []protoAttachmentSpec{
-					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
+					{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}},
 				},
 			}
 
@@ -3249,8 +3213,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					WaitForActive:  true,
 					WaitForDeleted: true,
 					Attachments: []protoAttachmentSpec{
-						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 					},
 				}
 
@@ -3310,8 +3274,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					WaitForActive:  true,
 					WaitForDeleted: true,
 					Attachments: []protoAttachmentSpec{
-						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
 					},
 				}
 
@@ -3373,8 +3337,8 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 						WaitForActive:  true,
 						WaitForDeleted: true,
 						Attachments: []protoAttachmentSpec{
-							{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}},
-							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}},
+							{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
 						},
 					}
 
@@ -3471,9 +3435,9 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					WaitForActive:  true,
 					WaitForDeleted: true,
 					Attachments: []protoAttachmentSpec{
-						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{}},
-						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}},
-						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), Primary: boolPtr(false), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID3), FloatingIP: strPtr("203.0.113.23")},
+						{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{}},
+						{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}},
+						{NetworkID: testNetworkID3, IPAddress: strPtr("10.0.0.12"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID3), FloatingIP: strPtr("203.0.113.23")},
 					},
 				})
 				priorState := makeDynamicValue(t, protoServerType, priorStateVal)
@@ -3489,20 +3453,17 @@ func TestServerResource_Update_FIPReconciliationAndFailurePersistence(t *testing
 					{
 						NetworkID:    testNetworkID,
 						IPAddress:    strPtr("10.0.0.10"),
-						Primary:      boolPtr(true),
 						SGIDs:        []string{},
 						FloatingIPID: strPtr(testFIPID1),
 					},
 					{
 						NetworkID: testNetworkID2,
 						IPAddress: strPtr("10.0.0.11"),
-						Primary:   boolPtr(false),
 						SGIDs:     []string{testSGID},
 					},
 					{
 						NetworkID:    testNetworkID3,
 						IPAddress:    strPtr("10.0.0.12"),
-						Primary:      boolPtr(false),
 						SGIDs:        []string{testSGID},
 						FloatingIPID: strPtr(testFIPID3),
 						FloatingIP:   strPtr("203.0.113.23"),
@@ -3641,8 +3602,8 @@ func TestServerResource_Delete_UnionDisassociation(t *testing.T) {
 		WaitForActive:  true,
 		WaitForDeleted: true,
 		Attachments: []protoAttachmentSpec{
-			{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), Primary: boolPtr(true), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
-			{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), Primary: boolPtr(false), SGIDs: []string{testSGID}}, // fip2 missing from public state
+			{NetworkID: testNetworkID, IPAddress: strPtr("10.0.0.10"), SGIDs: []string{testSGID}, FloatingIPID: strPtr(testFIPID1)},
+			{NetworkID: testNetworkID2, IPAddress: strPtr("10.0.0.11"), SGIDs: []string{testSGID}}, // fip2 missing from public state
 		},
 	})
 	privRaw, _ := json.Marshal(map[string][]string{

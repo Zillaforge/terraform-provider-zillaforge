@@ -1656,7 +1656,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1701,7 +1700,6 @@ resource "zillaforge_server" "srv1" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1712,7 +1710,6 @@ resource "zillaforge_server" "srv2" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1775,7 +1772,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1826,7 +1822,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -1883,7 +1878,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2096,7 +2090,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2191,7 +2184,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -2247,7 +2239,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -2265,7 +2256,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2331,7 +2321,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2490,7 +2479,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2642,7 +2630,6 @@ resource "zillaforge_server" "srv" {
   wait_for_deleted = true
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2697,7 +2684,6 @@ resource "zillaforge_server" "srv" {
   wait_for_deleted = true
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2769,7 +2755,6 @@ resource "zillaforge_server" "srv" {
   }
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2820,7 +2805,6 @@ resource "zillaforge_server" "imported" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -2899,7 +2883,6 @@ resource "zillaforge_server" "async_invalid" {
   wait_for_active = false
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -2935,7 +2918,6 @@ resource "zillaforge_server" "async" {
   wait_for_active = false
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -3004,7 +2986,6 @@ resource "zillaforge_server" "async_invalid_ref" {
   wait_for_active = false
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = zillaforge_floating_ip.fip.id
   }
@@ -3041,7 +3022,6 @@ resource "zillaforge_server" "async_null_ref" {
   wait_for_active = false
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = zillaforge_floating_ip.unused.device_id
   }
@@ -3128,14 +3108,12 @@ resource "zillaforge_server" "partial_build" {
 
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 
   network_attachment {
     network_id         = %q
     ip_address         = "10.0.2.99"
-    primary            = false
     security_group_ids = [%q]
   }
 }
@@ -3268,7 +3246,6 @@ resource "zillaforge_server" "default_sg" {
   image_id  = %q
   network_attachment {
     network_id = %q
-    primary    = true
     %s
   }
 }
@@ -3329,7 +3306,6 @@ resource "zillaforge_server" "default_sg" {
   image_id    = %q
   network_attachment {
     network_id = %q
-    primary    = true
     %s
   }
 }
@@ -3367,7 +3343,6 @@ resource "zillaforge_server" "async_empty_sg" {
   wait_for_active = false
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = []
   }
 }
@@ -3430,7 +3405,6 @@ resource "zillaforge_server" "async_pending_drift" {
   wait_for_active = false
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = []
   }
 }
@@ -3493,7 +3467,6 @@ resource "zillaforge_server" "unnamed_sg" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = []
   }
 }
@@ -3532,7 +3505,6 @@ resource "zillaforge_server" "async_err" {
   wait_for_active = false
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = []
   }
 }
@@ -3614,7 +3586,6 @@ resource "zillaforge_server" "sync_nic_err" {
   wait_for_active = true
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = []
     floating_ip_id     = %q
   }
@@ -3694,7 +3665,6 @@ resource "zillaforge_server" "wire" {
   user_data = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -3760,7 +3730,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -3819,7 +3788,6 @@ resource "zillaforge_server" "srv" {
   }
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -3885,7 +3853,6 @@ resource "zillaforge_server" "srv" {
   }
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -3939,7 +3906,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -4003,7 +3969,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -4057,7 +4022,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -4125,13 +4089,11 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
   network_attachment {
     network_id         = %q
-    primary            = false
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -4214,13 +4176,11 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
   network_attachment {
     network_id         = %q
-    primary            = false
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -4329,7 +4289,6 @@ resource "zillaforge_server" "srv" {
   }
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -4358,7 +4317,6 @@ resource "zillaforge_server" "srv" {
   }
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -4386,7 +4344,6 @@ resource "zillaforge_server" "srv" {
   }
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -4419,7 +4376,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -4440,7 +4396,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }
@@ -4495,7 +4450,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
 %s  }
 }
@@ -4586,7 +4540,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -4666,7 +4619,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
     floating_ip_id     = %q
   }
@@ -4732,7 +4684,6 @@ resource "zillaforge_server" "srv" {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }

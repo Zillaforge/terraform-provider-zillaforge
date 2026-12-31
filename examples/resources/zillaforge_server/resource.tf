@@ -70,7 +70,6 @@ resource "zillaforge_server" "web" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
   }
 }
@@ -102,7 +101,6 @@ resource "zillaforge_server" "app" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
   }
 
@@ -133,7 +131,10 @@ output "app_server_id" {
 
 // ---------------------------------------------------------------------------
 // Example 3: Server with multiple network attachments
-// Demonstrates multiple NICs, fixed IP, and per-NIC security groups
+// Demonstrates multiple NICs, fixed IP, and per-NIC security groups.
+// NICs are created in the order of the `network_attachment` blocks. This order
+// does not select the default route; the guest operating system decides that.
+// Keep the block order once the server exists: reordering is not supported.
 // ---------------------------------------------------------------------------
 
 resource "zillaforge_server" "database" {
@@ -145,7 +146,6 @@ resource "zillaforge_server" "database" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.public.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.web.security_groups[0].id]
   }
 
@@ -184,7 +184,6 @@ resource "zillaforge_server" "web_with_fip" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
     floating_ip_id     = zillaforge_floating_ip.example.id
   }
@@ -216,7 +215,6 @@ resource "zillaforge_server" "swap_server" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
     floating_ip_id     = zillaforge_floating_ip.swap_one.id
   }
@@ -302,7 +300,6 @@ resource "zillaforge_server" "web_wait_deleted" {
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
-    primary            = true
   }
 
   timeouts {
@@ -320,6 +317,5 @@ resource "zillaforge_server" "temp_no_wait" {
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
-    primary            = true
   }
 }

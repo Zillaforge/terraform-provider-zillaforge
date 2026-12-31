@@ -738,14 +738,14 @@ func TestMapServerWithNICsToState(t *testing.T) {
 		if len(attachments) != 2 {
 			t.Fatalf("attachments len = %d, want 2", len(attachments))
 		}
-		// Sorted by network_id: net-a first (primary=true), net-b second (primary=false).
-		if attachments[0].NetworkID.ValueString() != "net-a" || !attachments[0].Primary.ValueBool() {
+		// Sorted by network_id: net-a first, net-b second.
+		if attachments[0].NetworkID.ValueString() != "net-a" {
 			t.Fatalf("unexpected first attachment: %+v", attachments[0])
 		}
 		if attachments[0].FloatingIPID.ValueString() != "fip-1" || attachments[0].FloatingIP.ValueString() != "203.0.113.10" {
 			t.Fatalf("unexpected floating IP mapping: %+v", attachments[0])
 		}
-		if attachments[1].NetworkID.ValueString() != "net-b" || attachments[1].Primary.ValueBool() {
+		if attachments[1].NetworkID.ValueString() != "net-b" {
 			t.Fatalf("unexpected second attachment: %+v", attachments[1])
 		}
 		// Ensure input slice was not mutated in place.
@@ -767,7 +767,6 @@ func TestBuildPlannedNetworkAttachments(t *testing.T) {
 		{
 			NetworkID:        types.StringValue("net-1"),
 			IPAddress:        types.StringUnknown(),
-			Primary:          types.BoolUnknown(),
 			SecurityGroupIDs: sgList,
 			FloatingIPID:     types.StringNull(),
 			FloatingIP:       types.StringUnknown(),
@@ -775,7 +774,6 @@ func TestBuildPlannedNetworkAttachments(t *testing.T) {
 		{
 			NetworkID:        types.StringValue("net-2"),
 			IPAddress:        types.StringValue("10.0.2.9"),
-			Primary:          types.BoolValue(false),
 			SecurityGroupIDs: types.ListNull(types.StringType),
 			FloatingIPID:     types.StringNull(),
 			FloatingIP:       types.StringUnknown(),
@@ -794,10 +792,10 @@ func TestBuildPlannedNetworkAttachments(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("len = %d, want 2", len(got))
 	}
-	if got[0].NetworkID.ValueString() != "net-1" || !got[0].IPAddress.IsNull() || !got[0].Primary.ValueBool() || !got[0].FloatingIP.IsNull() || !got[0].FloatingIPID.IsNull() {
+	if got[0].NetworkID.ValueString() != "net-1" || !got[0].IPAddress.IsNull() || !got[0].FloatingIP.IsNull() || !got[0].FloatingIPID.IsNull() {
 		t.Fatalf("unexpected first planned attachment: %+v", got[0])
 	}
-	if got[1].NetworkID.ValueString() != "net-2" || got[1].IPAddress.ValueString() != "10.0.2.9" || got[1].Primary.ValueBool() || !got[1].SecurityGroupIDs.IsNull() {
+	if got[1].NetworkID.ValueString() != "net-2" || got[1].IPAddress.ValueString() != "10.0.2.9" || !got[1].SecurityGroupIDs.IsNull() {
 		t.Fatalf("unexpected second planned attachment: %+v", got[1])
 	}
 }
@@ -812,7 +810,6 @@ func TestBuildServerCreateRequest_WireContract(t *testing.T) {
 	attObj, d := types.ObjectValue(NetworkAttachmentAttrTypes(), map[string]attr.Value{
 		"network_id":         types.StringValue("net-1"),
 		"ip_address":         types.StringValue("10.0.0.15"),
-		"primary":            types.BoolValue(true),
 		"security_group_ids": sgList,
 		"floating_ip_id":     types.StringNull(),
 		"floating_ip":        types.StringNull(),

@@ -36,7 +36,6 @@ resource "zillaforge_server" %q {
   image_id  = %q
   network_attachment {
     network_id         = %q
-    primary            = true
     security_group_ids = [%q]
   }
 }

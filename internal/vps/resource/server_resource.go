@@ -27,7 +27,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -497,25 +496,6 @@ func persistPartialCreatedServerState(
 	return persistDiags
 }
 
-func hasExplicitPrimaryAttachment(attachments []resourcemodels.NetworkAttachmentModel) bool {
-	for _, att := range attachments {
-		if !att.Primary.IsNull() && !att.Primary.IsUnknown() && att.Primary.ValueBool() {
-			return true
-		}
-	}
-	return false
-}
-
-func resolveAttachmentPrimary(att resourcemodels.NetworkAttachmentModel, idx int, hasExplicitPrimary bool) types.Bool {
-	if !att.Primary.IsNull() && !att.Primary.IsUnknown() {
-		return att.Primary
-	}
-	if !hasExplicitPrimary && idx == 0 {
-		return types.BoolValue(true)
-	}
-	return types.BoolValue(false)
-}
-
 func isExplicitlyEmptyList(ctx context.Context, list types.List) bool {
 	if list.IsNull() || list.IsUnknown() {
 		return false
@@ -602,9 +582,8 @@ func (r *ServerResource) Schema(ctx context.Context, req resource.SchemaRequest,
 
 		Blocks: map[string]schema.Block{
 			"network_attachment": schema.ListNestedBlock{
-				MarkdownDescription: "Network interfaces to attach to the server. Each block defines a network connection. At least one network attachment is required, and at most one can be marked as `primary=true`.",
+				MarkdownDescription: "Network interfaces to attach to the server. Each block defines a network connection. At least one network attachment is required. Block order sets the NIC order only when the server is created; it does not select the default route, which is decided by the guest operating system. Reordering the blocks of an existing server is not supported, so keep their existing order. After importing a server, write the blocks in ascending `network_id` order.",
 				Validators: []validator.List{
-					validators.NetworkAttachmentPrimaryConstraint(),
 					listvalidator.SizeAtLeast(1),
 				},
 				NestedObject: schema.NestedBlockObject{
@@ -624,14 +603,6 @@ func (r *ServerResource) Schema(ctx context.Context, req resource.SchemaRequest,
 								// Don't use UseStateForUnknown() here - when network_id changes,
 								// ip_address must be recomputed for the new network
 								modifiers.IPAddressUnknownOnNetworkChange(),
-							},
-						},
-						"primary": schema.BoolAttribute{
-							MarkdownDescription: "Whether this is the primary network interface for the server. At most one network attachment can have `primary=true`. The primary interface is used for default routing.",
-							Optional:            true,
-							Computed:            true,
-							PlanModifiers: []planmodifier.Bool{
-								boolplanmodifier.UseStateForUnknown(),
 							},
 						},
 						"security_group_ids": schema.ListAttribute{
@@ -1116,8 +1087,7 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 			}
 		}
 	} else {
-		// Reorder network_attachment to match user-provided plan order (preserve which block was marked primary).
-		// We prefer plan's order/primary selection since the API does not expose a stable primary flag.
+		// Reorder network_attachment to match user-provided plan order so state matches the plan.
 		nicMap := make(map[string]*servermodels.ServerNIC, len(nics))
 		for _, nic := range nics {
 			nicMap[nic.NetworkID] = nic
@@ -1125,10 +1095,8 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 
 		networkAttachmentAttrTypes := helper.NetworkAttachmentAttrTypes()
 
-		hasExplicitPrimary := hasExplicitPrimaryAttachment(planNetworkAttachments)
-
 		ordered := make([]attr.Value, 0, len(planNetworkAttachments))
-		for idx, p := range planNetworkAttachments {
+		for _, p := range planNetworkAttachments {
 			nid := p.NetworkID.ValueString()
 			nic := nicMap[nid]
 
@@ -1142,7 +1110,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 				if !p.IPAddress.IsNull() && !p.IPAddress.IsUnknown() {
 					ipAddress = p.IPAddress
 				}
-				primary := resolveAttachmentPrimary(p, idx, hasExplicitPrimary)
 				sgList := types.ListNull(types.StringType)
 				if !p.SecurityGroupIDs.IsNull() && !p.SecurityGroupIDs.IsUnknown() {
 					sgList = p.SecurityGroupIDs
@@ -1155,7 +1122,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 				attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 					"network_id":         types.StringValue(nid),
 					"ip_address":         ipAddress,
-					"primary":            primary,
 					"security_group_ids": sgList,
 					"floating_ip_id":     floatingIPID,
 					"floating_ip":        types.StringNull(),
@@ -1209,7 +1175,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 			attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 				"network_id":         types.StringValue(nid),
 				"ip_address":         ipAddress,
-				"primary":            resolveAttachmentPrimary(p, idx, hasExplicitPrimary),
 				"security_group_ids": sgList,
 				"floating_ip_id":     floatingIPID,
 				"floating_ip":        floatingIPAddress,
@@ -1255,7 +1220,6 @@ func (r *ServerResource) Create(ctx context.Context, req resource.CreateRequest,
 			attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 				"network_id":         types.StringValue(nic.NetworkID),
 				"ip_address":         ipAddress,
-				"primary":            types.BoolValue(false),
 				"security_group_ids": sgList,
 				"floating_ip_id":     floatingIPID,
 				"floating_ip":        floatingIPAddress,
@@ -1581,15 +1545,9 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 							ipAddress = p.IPAddress
 						}
 
-						primary := types.BoolValue(nic.Primary.ValueBool())
-						if isBuild && !p.Primary.IsNull() && !p.Primary.IsUnknown() {
-							primary = p.Primary
-						}
-
 						attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 							"network_id":         types.StringValue(nid),
 							"ip_address":         ipAddress,
-							"primary":            primary,
 							"security_group_ids": sgList,
 							"floating_ip_id":     nic.FloatingIPID,
 							"floating_ip":        nic.FloatingIP,
@@ -1602,7 +1560,6 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 						attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 							"network_id":         p.NetworkID,
 							"ip_address":         p.IPAddress,
-							"primary":            p.Primary,
 							"security_group_ids": p.SecurityGroupIDs,
 							"floating_ip_id":     p.FloatingIPID,
 							"floating_ip":        p.FloatingIP,
@@ -1645,7 +1602,6 @@ func (r *ServerResource) Read(ctx context.Context, req resource.ReadRequest, res
 						attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 							"network_id":         types.StringValue(nic.NetworkID.ValueString()),
 							"ip_address":         ipAddress,
-							"primary":            types.BoolValue(nic.Primary.ValueBool()),
 							"security_group_ids": sgList,
 							"floating_ip_id":     nic.FloatingIPID,
 							"floating_ip":        nic.FloatingIP,
@@ -2856,10 +2812,9 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 				createdNetworks[nc.NetworkID] = struct{}{}
 			}
 			nextDefaults := make(map[string]defaultSGState)
-			hasExplicitPrimary := hasExplicitPrimaryAttachment(planNetworkAttachments)
 
 			ordered := make([]attr.Value, 0, len(planNetworkAttachments))
-			for idx, p := range planNetworkAttachments {
+			for _, p := range planNetworkAttachments {
 				nid := p.NetworkID.ValueString()
 				nic := nicMap[nid]
 				if nic == nil {
@@ -2975,7 +2930,6 @@ func (r *ServerResource) Update(ctx context.Context, req resource.UpdateRequest,
 				attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 					"network_id":         types.StringValue(nid),
 					"ip_address":         ipAddress,
-					"primary":            resolveAttachmentPrimary(p, idx, hasExplicitPrimary),
 					"security_group_ids": sgList,
 					"floating_ip_id":     floatingIPID,
 					"floating_ip":        floatingIPAddress,

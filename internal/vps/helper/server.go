@@ -43,7 +43,6 @@ func NetworkAttachmentAttrTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"network_id":         types.StringType,
 		"ip_address":         types.StringType,
-		"primary":            types.BoolType,
 		"security_group_ids": types.ListType{ElemType: types.StringType},
 		"floating_ip_id":     types.StringType,
 		"floating_ip":        types.StringType,
@@ -339,9 +338,6 @@ func MapServerWithNICsToState(ctx context.Context, serverRes *serversdk.ServerRe
 			ipAddress = types.StringValue(nic.Addresses[0])
 		}
 
-		// No API primary flag available - use first NIC as primary (fallback).
-		isPrimary := i == 0
-
 		// Extract floating IP information if associated.
 		floatingIPID := types.StringNull()
 		floatingIPAddress := types.StringNull()
@@ -353,7 +349,6 @@ func MapServerWithNICsToState(ctx context.Context, serverRes *serversdk.ServerRe
 		attObj, d := types.ObjectValue(networkAttachmentAttrTypes, map[string]attr.Value{
 			"network_id":         types.StringValue(nic.NetworkID),
 			"ip_address":         ipAddress,
-			"primary":            types.BoolValue(isPrimary),
 			"security_group_ids": sgList,
 			"floating_ip_id":     floatingIPID,
 			"floating_ip":        floatingIPAddress,
@@ -396,26 +391,11 @@ func BuildPlannedNetworkAttachments(ctx context.Context, planAttachments []resou
 	var diags diag.Diagnostics
 	attrTypes := NetworkAttachmentAttrTypes()
 
-	hasExplicitPrimary := false
-	for _, p := range planAttachments {
-		if !p.Primary.IsNull() && !p.Primary.IsUnknown() && p.Primary.ValueBool() {
-			hasExplicitPrimary = true
-			break
-		}
-	}
-
 	items := make([]attr.Value, 0, len(planAttachments))
-	for i, p := range planAttachments {
+	for _, p := range planAttachments {
 		ipAddress := types.StringNull()
 		if !p.IPAddress.IsNull() && !p.IPAddress.IsUnknown() {
 			ipAddress = p.IPAddress
-		}
-
-		primary := types.BoolValue(false)
-		if !p.Primary.IsNull() && !p.Primary.IsUnknown() {
-			primary = p.Primary
-		} else if !hasExplicitPrimary && i == 0 {
-			primary = types.BoolValue(true)
 		}
 
 		sgList := types.ListNull(types.StringType)
@@ -431,7 +411,6 @@ func BuildPlannedNetworkAttachments(ctx context.Context, planAttachments []resou
 		attObj, d := types.ObjectValue(attrTypes, map[string]attr.Value{
 			"network_id":         p.NetworkID,
 			"ip_address":         ipAddress,
-			"primary":            primary,
 			"security_group_ids": sgList,
 			"floating_ip_id":     floatingIPID,
 			"floating_ip":        types.StringNull(),

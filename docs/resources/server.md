@@ -85,7 +85,6 @@ resource "zillaforge_server" "web" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
   }
 }
@@ -117,7 +116,6 @@ resource "zillaforge_server" "app" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
   }
 
@@ -148,7 +146,10 @@ output "app_server_id" {
 
 // ---------------------------------------------------------------------------
 // Example 3: Server with multiple network attachments
-// Demonstrates multiple NICs, fixed IP, and per-NIC security groups
+// Demonstrates multiple NICs, fixed IP, and per-NIC security groups.
+// NICs are created in the order of the `network_attachment` blocks. This order
+// does not select the default route; the guest operating system decides that.
+// Keep the block order once the server exists: reordering is not supported.
 // ---------------------------------------------------------------------------
 
 resource "zillaforge_server" "database" {
@@ -160,7 +161,6 @@ resource "zillaforge_server" "database" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.public.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.web.security_groups[0].id]
   }
 
@@ -199,7 +199,6 @@ resource "zillaforge_server" "web_with_fip" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
     floating_ip_id     = zillaforge_floating_ip.example.id
   }
@@ -231,7 +230,6 @@ resource "zillaforge_server" "swap_server" {
 
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
-    primary            = true
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
     floating_ip_id     = zillaforge_floating_ip.swap_one.id
   }
@@ -317,7 +315,6 @@ resource "zillaforge_server" "web_wait_deleted" {
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
-    primary            = true
   }
 
   timeouts {
@@ -335,7 +332,6 @@ resource "zillaforge_server" "temp_no_wait" {
   network_attachment {
     network_id         = data.zillaforge_networks.default.networks[0].id
     security_group_ids = [data.zillaforge_security_groups.default.security_groups[0].id]
-    primary            = true
   }
 }
 ```
@@ -353,7 +349,7 @@ resource "zillaforge_server" "temp_no_wait" {
 
 - `description` (String) A human-readable description of the server. Maximum 1000 characters.
 - `keypair` (String) The ID of the SSH keypair to inject into the server for authentication (sent unchanged as `keypair_id`). **Changing this attribute is not supported and will be rejected at plan time.** Use the `zillaforge_keypairs` data source to list available keypairs or create a new one with the `zillaforge_keypair` resource.
-- `network_attachment` (Block List) Network interfaces to attach to the server. Each block defines a network connection. At least one network attachment is required, and at most one can be marked as `primary=true`. (see [below for nested schema](#nestedblock--network_attachment))
+- `network_attachment` (Block List) Network interfaces to attach to the server. Each block defines a network connection. At least one network attachment is required. Block order sets the NIC order only when the server is created; it does not select the default route, which is decided by the guest operating system. Reordering the blocks of an existing server is not supported, so keep their existing order. After importing a server, write the blocks in ascending `network_id` order. (see [below for nested schema](#nestedblock--network_attachment))
 - `password` (String, Sensitive) Raw password for the server. The provider automatically Base64-encodes this value once before sending it to the API; do not pre-encode it. **Changing this attribute is not supported and will be rejected at plan time.** This attribute is sensitive and will not appear in logs or plan output.
 - `timeouts` (Block, Optional) Configurable timeouts for create, update, and delete operations. (see [below for nested schema](#nestedblock--timeouts))
 - `user_data` (String, Sensitive) Raw cloud-init user data for configuring the server on first boot. The provider automatically Base64-encodes this value once into `boot_script` before sending it to the API; do not wrap it in `base64encode()`. Maximum size 64KB. **Changing this attribute is not supported and will be rejected at plan time.** The user data is not returned by the API for security reasons, so it will not appear in state after import.
@@ -378,7 +374,6 @@ Optional:
 
 - `floating_ip_id` (String) UUID of the floating IP to associate with this network interface. When specified, the floating IP will be associated with this network attachment. Remove this attribute or set to null to disassociate the floating IP. Note: The floating IP must exist and not be associated with another server.
 - `ip_address` (String) Optional fixed IPv4 address to assign to this network interface. If not specified, an IP address will be automatically assigned via DHCP. Must be a valid IPv4 address within the network's CIDR range.
-- `primary` (Boolean) Whether this is the primary network interface for the server. At most one network attachment can have `primary=true`. The primary interface is used for default routing.
 - `security_group_ids` (List of String) List of security group IDs to apply to this network interface. Use the `zillaforge_security_groups` data source to list available security groups.
 
 Read-Only:

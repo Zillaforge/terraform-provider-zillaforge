@@ -199,8 +199,6 @@ func TestAccServerResource_MultiNetwork(t *testing.T) {
 					resource.TestCheckResourceAttr("zillaforge_server.test", "network_attachment.#", "2"),
 					resource.TestCheckResourceAttrPair("zillaforge_server.test", "network_attachment.0.network_id", "zillaforge_network.net1", "id"),
 					resource.TestCheckResourceAttrPair("zillaforge_server.test", "network_attachment.1.network_id", "zillaforge_network.net2", "id"),
-					resource.TestCheckResourceAttr("zillaforge_server.test", "network_attachment.0.primary", "true"),
-					resource.TestCheckResourceAttr("zillaforge_server.test", "network_attachment.1.primary", "false"),
 				),
 			},
 		},
@@ -225,13 +223,11 @@ resource "zillaforge_server" "test" {
 
   network_attachment {
     network_id         = zillaforge_network.net1.id
-    primary            = true
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 
   network_attachment {
     network_id         = zillaforge_network.net2.id
-    primary            = false
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
@@ -1494,7 +1490,6 @@ resource "zillaforge_server" "test" {
 
   network_attachment {
     network_id         = zillaforge_network.test.id
-    primary            = true
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
@@ -1561,7 +1556,6 @@ resource "zillaforge_server" "test" {
 
   network_attachment {
     network_id         = zillaforge_network.test.id
-    primary            = true
     security_group_ids = [zillaforge_security_group.sg.id]
   }
 }
